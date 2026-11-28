@@ -276,7 +276,14 @@ function MainApp() {
         }
       })
       .catch(() => {})
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        invoke<boolean>("is_core_running")
+          .then((running) => {
+            if (running) setConnected(true);
+          })
+          .catch(() => {});
+        setLoaded(true);
+      });
   }, []);
 
   useEffect(() => {
@@ -538,7 +545,7 @@ function MainApp() {
       const method = settings.pingMethod || "tcp";
       const timeoutMs = settings.pingTimeoutMs || 2000;
       const ms =
-        (method === "http_head" || method === "http_get") && connected
+        (method === "http_head" || method === "http_get" || (connected && method === "tcp"))
           ? await invoke<number>("ping_url", {
               url: settings.pingUrl || "https://www.gstatic.com/generate_204",
               proxyPort: settings.localPort,
@@ -889,6 +896,7 @@ function MainApp() {
 
         {activeTab === "settings" && (
           <SettingsPage
+            onRequireAdmin={() => setAdminModalOpen(true)}
             settings={settings}
             onChange={(next) => {
               if (next.autoStart !== settings.autoStart) {

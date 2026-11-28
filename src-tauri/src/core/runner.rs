@@ -219,6 +219,7 @@ pub fn connect_vpn(
 #[tauri::command]
 pub fn disconnect_vpn(state: tauri::State<'_, SharedCore>) -> Result<(), String> {
     let mut manager = state.lock().map_err(|e| e.to_string())?;
+    let had_child = manager.child.is_some() || manager.aux_child.is_some();
     if let Some(mut child) = manager.child.take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -227,6 +228,17 @@ pub fn disconnect_vpn(state: tauri::State<'_, SharedCore>) -> Result<(), String>
     if let Some(mut aux) = manager.aux_child.take() {
         let _ = aux.kill();
         let _ = aux.wait();
+    }
+    if !had_child {
+        #[cfg(target_os = "windows")]
+        {
+            let mut kill_cmd = Command::new("taskkill");
+            kill_cmd
+                .args(["/F", "/IM", "sing-box.exe", "/IM", "xray.exe"])
+                .creation_flags(0x08000000);
+            let _ = kill_cmd.output();
+            manager.push_log("[67VPN] Фоновый туннель остановлен".to_string());
+        }
     }
     manager.active_core = None;
     Ok(())
@@ -281,15 +293,25 @@ pub fn set_log_limit(state: tauri::State<'_, SharedCore>, limit: usize) -> Resul
 #[tauri::command]
 pub fn is_core_running(state: tauri::State<'_, SharedCore>) -> bool {
     if let Ok(mut mgr) = state.lock() {
-        let main_ok = match mgr.child {
-            Some(ref mut child) => matches!(child.try_wait(), Ok(None)),
-            None => false,
-        };
-        let aux_ok = match mgr.aux_child {
-            Some(ref mut aux) => matches!(aux.try_wait(), Ok(None)),
-            None => true,
-        };
-        return main_ok && aux_ok;
+        if mgr.child.is_some() {
+            let main_ok = match mgr.child {
+                Some(ref mut child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            };
+            let aux_ok = match mgr.aux_child {
+                Some(ref mut aux) => matches!(aux.try_wait(), Ok(None)),
+                None => true,
+            };
+            return main_ok && aux_ok;
+        }
+    }
+    // Check if a detached core from a previous session is still listening
+    let probe_timeout = Duration::from_millis(120);
+    for port in [10808u16, 9090u16] {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpStream::connect_timeout(&addr, probe_timeout).is_ok() {
+            return true;
+        }
     }
     false
 }

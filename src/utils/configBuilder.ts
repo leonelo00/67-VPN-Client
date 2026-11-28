@@ -118,7 +118,7 @@ export function buildSingBoxTunBridgeConfig(
 
   const routeRules: Record<string, unknown>[] = [
     ...(settings.sniffing !== false ? [{ action: "sniff" }] : []),
-    { process_name: ["xray.exe"], outbound: "direct" },
+    { process_name: ["xray.exe", "67_VPN_Client.exe"], outbound: "direct" },
   ];
   const ruleSets = new Map<string, { tag: string; url: string }>();
 
@@ -399,8 +399,10 @@ function buildSingBoxConfig(
     { tag: "dns-local", type: "local" },
   ];
 
-  const routeRules: Record<string, unknown>[] =
-    settings.sniffing !== false ? [{ action: "sniff" }] : [];
+  const routeRules: Record<string, unknown>[] = [
+    ...(settings.sniffing !== false ? [{ action: "sniff" }] : []),
+    ...(mode === "tun" ? [{ process_name: ["67_VPN_Client.exe"], outbound: "direct" }] : []),
+  ];
   const ruleSets = new Map<string, { tag: string; url: string }>();
   const activeProfile = settings.routingProfiles?.find(
     (p) => p.id === settings.activeProfileId

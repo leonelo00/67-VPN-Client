@@ -1,4 +1,4 @@
-﻿use std::net::{TcpStream, ToSocketAddrs};
+﻿use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
@@ -11,6 +11,7 @@ pub async fn ping_server(
     timeout_ms: Option<u64>,
 ) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(2000).clamp(300, 10000));
         let addr_str = format!("{}:{}", address, port);
         let socket_addr = addr_str
             .to_socket_addrs()
@@ -18,7 +19,6 @@ pub async fn ping_server(
             .next()
             .ok_or_else(|| "No address resolved".to_string())?;
 
-        let timeout = Duration::from_millis(timeout_ms.unwrap_or(2000).clamp(300, 10000));
         let start = Instant::now();
         TcpStream::connect_timeout(&socket_addr, timeout)
             .map_err(|e| format!("Timeout: {}", e))?;

@@ -225,6 +225,7 @@ export const defaultSettings: AppSettings = {
 };
 
 interface SettingsPageProps {
+  onRequireAdmin?: () => void;
   settings: AppSettings;
   onChange: (next: AppSettings) => void;
   onResetStats: () => void;
@@ -245,6 +246,7 @@ type CategoryId =
   | "about";
 
 export function SettingsPage({
+  onRequireAdmin,
   settings: savedSettings,
   onChange,
   onResetStats,
@@ -290,6 +292,15 @@ export function SettingsPage({
 
   const update = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
     setSettings((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const requireAdmin = async (): Promise<boolean> => {
+    const ok = await invoke<boolean>("is_admin").catch(() => true);
+    if (!ok) {
+      onRequireAdmin?.();
+      return false;
+    }
+    return true;
   };
 
   const categories: { id: CategoryId; label: string; icon: React.ReactNode }[] = [
@@ -374,7 +385,10 @@ export function SettingsPage({
               label="Автозапуск с Windows"
               desc="Запускать 67 VPN при входе в систему"
               checked={settings.autoStart}
-              onToggle={(v) => update("autoStart", v)}
+              onToggle={async (v) => {
+                if (!(await requireAdmin())) return;
+                update("autoStart", v);
+              }}
             />
             <Toggle
               label="Запуск свёрнутым в трей"
@@ -570,7 +584,10 @@ export function SettingsPage({
               label="Kill Switch"
               desc="Блокировать трафик при падении VPN-туннеля"
               checked={settings.killSwitch}
-              onToggle={(v) => update("killSwitch", v)}
+              onToggle={async (v) => {
+                if (!(await requireAdmin())) return;
+                update("killSwitch", v);
+              }}
             />
             <div className="settings-card">
               <div>
@@ -581,7 +598,10 @@ export function SettingsPage({
               </div>
               <button
                 className="check-btn"
-                onClick={() => invoke("set_kill_switch", { enable: false }).catch(() => {})}
+                onClick={async () => {
+                  if (!(await requireAdmin())) return;
+                  invoke("set_kill_switch", { enable: false }).catch(() => {});
+                }}
               >
                 Сбросить
               </button>
