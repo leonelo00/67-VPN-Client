@@ -1,4 +1,4 @@
-﻿use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+﻿use std::net::{TcpStream, ToSocketAddrs};
 use std::process::Command;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]

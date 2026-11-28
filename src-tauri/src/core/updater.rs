@@ -213,13 +213,21 @@ pub async fn download_and_run_update(
     #[cfg(target_os = "windows")]
     {
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let script = format!(
-            "\"{}\" /S && start \"\" \"{}\"",
+        let install_dir = current_exe
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let bat_path = std::env::temp_dir().join("67vpn_update.bat");
+        let bat_content = format!(
+            "@echo off\r\ntimeout /t 2 /nobreak >nul\r\n\"{}\" /S /D={}\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
             tmp_exe.display(),
+            install_dir,
             current_exe.display()
         );
+        std::fs::write(&bat_path, bat_content).map_err(|e| e.to_string())?;
         let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", &script]).creation_flags(0x08000000);
+        cmd.args(["/C", &bat_path.to_string_lossy()])
+            .creation_flags(0x08000000);
         cmd.spawn()
             .map_err(|e| format!("Не удалось запустить установщик: {}", e))?;
     }

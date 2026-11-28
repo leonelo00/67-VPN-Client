@@ -58,7 +58,18 @@ export function AboutSettings({
           </div>
         </div>
         <button
-          className={`toggle-btn ${includePrerelease ? "active" : ""}`}
+          style={{
+            padding: "6px 14px",
+            borderRadius: 8,
+            fontSize: 12.5,
+            fontWeight: 600,
+            cursor: "pointer",
+            background: includePrerelease ? "rgba(34, 197, 94, 0.16)" : "rgba(255, 255, 255, 0.06)",
+            border: includePrerelease
+              ? "1px solid rgba(34, 197, 94, 0.45)"
+              : "1px solid var(--border-color)",
+            color: includePrerelease ? "var(--accent)" : "var(--text-secondary)",
+          }}
           onClick={() => onTogglePrerelease(!includePrerelease)}
         >
           {includePrerelease ? "Вкл" : "Выкл"}
