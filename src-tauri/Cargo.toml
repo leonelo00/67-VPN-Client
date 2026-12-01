@@ -1,6 +1,6 @@
 [package]
 name = "vpn67-client"
-version = "0.9.3"
+version = "0.9.4"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -31,6 +31,8 @@ dirs = "7.0.0"
 webview2-com = "0.39.1"
 windows-core = "0.62.2"
 tauri-plugin-single-instance = "2.5.5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "stream"] }
+futures-util = "0.3"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

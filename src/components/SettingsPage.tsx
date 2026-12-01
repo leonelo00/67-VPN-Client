@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AboutSettings } from "./settings/AboutSettings";
+import { exportRoutingProfile, importRoutingProfile } from "../utils/routingProfiles";
+import type { GeoCacheInfo } from "../utils/configBuilder";
 import {
   Sliders,
   Cpu,
@@ -268,7 +270,18 @@ export function SettingsPage({
 
   const [cat, setCat] = useState<CategoryId>("general");
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [routingMsg, setRoutingMsg] = useState<string | null>(null);
+  const [geoCache, setGeoCache] = useState<GeoCacheInfo | null>(null);
+  const [geoBusy, setGeoBusy] = useState(false);
+  const [geoMsg, setGeoMsg] = useState<string | null>(null);
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (cat !== "routing") return;
+    invoke<GeoCacheInfo>("get_geo_cache_info")
+      .then(setGeoCache)
+      .catch(() => {});
+  }, [cat]);
   const [ruleInput, setRuleInput] = useState<{
     directDomain: string;
     directIp: string;
@@ -1027,12 +1040,65 @@ export function SettingsPage({
 
           return (
             <>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
                   Профили маршрутизации
                 </span>
-                <button
-                  className="primary-btn"
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <label
+                    className="check-btn"
+                    style={{ cursor: "pointer", display: "flex", alignItems: "center", gap: 6 }}
+                  >
+                    <Upload size={14} />
+                    Импорт JSON
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      style={{ display: "none" }}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file) return;
+                        try {
+                          const text = await file.text();
+                          const imported = importRoutingProfile(text);
+                          update("routingProfiles", [...profiles, imported]);
+                          setEditingProfileId(imported.id);
+                        } catch (err) {
+                          alert(`Ошибка импорта профиля: ${String(err)}`);
+                        }
+                      }}
+                    />
+                  </label>
+                  <button
+                    className="check-btn"
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                    onClick={async () => {
+                      const active =
+                        profiles.find((p) => p.id === settings.activeProfileId) || profiles[0];
+                      if (!active) return;
+                      try {
+                        const json = exportRoutingProfile(active);
+                        const defaultName = `${active.name.replace(/[\\/:*?"<>|]/g, "_") || "profile"}.json`;
+                        const saved = await invoke<boolean>("save_text_file", {
+                          defaultName,
+                          content: json,
+                        });
+                        if (saved) {
+                          setRoutingMsg("Профиль сохранён");
+                          setTimeout(() => setRoutingMsg(null), 3000);
+                        }
+                      } catch (err) {
+                        setRoutingMsg(`Ошибка экспорта: ${String(err)}`);
+                        setTimeout(() => setRoutingMsg(null), 4000);
+                      }
+                    }}
+                  >
+                    <Download size={14} />
+                    Экспорт JSON
+                  </button>
+                  <button
+                    className="primary-btn"
                   style={{ display: "flex", alignItems: "center", gap: 6 }}
                   onClick={() => {
                     const id = crypto.randomUUID();
@@ -1061,6 +1127,7 @@ export function SettingsPage({
                 >
                   <Plus size={14} /> Новый профиль
                 </button>
+                </div>
               </div>
 
               {profiles.map((prof) => {
@@ -1128,6 +1195,82 @@ export function SettingsPage({
                   </div>
                 );
               })}
+
+              {routingMsg && (
+                <div style={{ fontSize: 12, color: "var(--accent)", marginTop: 4 }}>
+                  {routingMsg}
+                </div>
+              )}
+
+              <div className="settings-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10, marginTop: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>Geo-базы (Офлайн-кэш)</div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                      Кэшировано файлов: {geoCache?.tags?.length ?? 0}
+                      {geoCache?.dir ? ` · ${geoCache.dir}` : ""}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="check-btn"
+                      disabled={geoBusy}
+                      style={{ display: "flex", alignItems: "center", gap: 6 }}
+                      onClick={async () => {
+                        setGeoBusy(true);
+                        setGeoMsg(null);
+                        try {
+                          const tagSet = new Set<string>();
+                          for (const p of profiles) {
+                            for (const r of [...p.directRules, ...p.proxyRules, ...p.blockRules]) {
+                              const t = r.trim().toLowerCase();
+                              if (t.startsWith("geosite:") || t.startsWith("geoip:")) {
+                                tagSet.add(t.replace("geosite:", "geosite-").replace("geoip:", "geoip-"));
+                              }
+                            }
+                          }
+                          const tags =
+                            tagSet.size > 0
+                              ? Array.from(tagSet)
+                              : ["geosite-category-ads", "geosite-cn", "geoip-ru", "geoip-private"];
+                          const info = await invoke<GeoCacheInfo>("sync_geo_rulesets", { tags });
+                          setGeoCache(info);
+                          setGeoMsg(`Синхронизировано файлов: ${info.tags.length}`);
+                        } catch (err) {
+                          setGeoMsg(`Ошибка: ${String(err)}`);
+                        } finally {
+                          setGeoBusy(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw size={14} />
+                      {geoBusy ? "Загрузка..." : "Обновить Geo-базы"}
+                    </button>
+                    <button
+                      className="check-btn"
+                      disabled={geoBusy}
+                      onClick={async () => {
+                        setGeoBusy(true);
+                        setGeoMsg(null);
+                        try {
+                          const info = await invoke<GeoCacheInfo>("clear_geo_cache");
+                          setGeoCache(info);
+                          setGeoMsg("Кэш очищен");
+                        } catch (err) {
+                          setGeoMsg(`Ошибка: ${String(err)}`);
+                        } finally {
+                          setGeoBusy(false);
+                        }
+                      }}
+                    >
+                      Очистить кэш
+                    </button>
+                  </div>
+                </div>
+                {geoMsg && (
+                  <div style={{ fontSize: 12, color: "var(--accent)" }}>{geoMsg}</div>
+                )}
+              </div>
             </>
           );
         })()}

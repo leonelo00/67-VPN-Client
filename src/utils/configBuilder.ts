@@ -1,11 +1,18 @@
-import { ServerNode } from "./parser";
+﻿import { ServerNode } from "./parser";
 import { AppSettings } from "../components/SettingsPage";
+
+export interface GeoCacheInfo {
+  dir: string;
+  tags: string[];
+  total_bytes?: number;
+}
 
 export function buildCoreConfig(
   core: "sing-box" | "xray",
   server: ServerNode,
   mode: "tun" | "proxy",
-  settings: AppSettings
+  settings: AppSettings,
+  geoCache?: GeoCacheInfo
 ): string {
   if (server.rawUri?.startsWith("raw-json://")) {
     return server.rawUri.slice("raw-json://".length);
@@ -16,16 +23,17 @@ export function buildCoreConfig(
     );
   }
   if (core === "sing-box") {
-    return buildSingBoxConfig(server, mode, settings);
+    return buildSingBoxConfig(server, mode, settings, geoCache);
   }
   return buildXrayConfig(server, settings);
 }
 
 function pushParsedRuleGroup(
   routeRules: Record<string, unknown>[],
-  ruleSets: Map<string, { tag: string; url: string }>,
+  ruleSets: Map<string, Record<string, unknown>>,
   rules: string[],
-  outboundTag: string
+  outboundTag: string,
+  geoCache?: GeoCacheInfo
 ) {
   const ipCidrs: string[] = [];
   const domainSuffixes: string[] = [];
@@ -48,10 +56,19 @@ function pushParsedRuleGroup(
       // Skip categories that do not exist in SagerNet/sing-geosite (avoid 404 FATAL)
       if (name && name !== "win-spy" && name !== "whitelist") {
         const tag = `geosite-${name}`;
-        ruleSets.set(tag, {
-          tag,
-          url: `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-${name}.srs`,
-        });
+        if (geoCache?.tags.includes(tag)) {
+          ruleSets.set(tag, {
+            tag,
+            type: "local",
+            format: "binary",
+            path: `${geoCache.dir}\\${tag}.srs`,
+          });
+        } else {
+          ruleSets.set(tag, {
+            tag,
+            url: `https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-${name}.srs`,
+          });
+        }
         matchedRuleSets.push(tag);
       }
       continue;
@@ -60,10 +77,19 @@ function pushParsedRuleGroup(
       const name = item.slice(6).trim().toLowerCase();
       if (name) {
         const tag = `geoip-${name}`;
-        ruleSets.set(tag, {
-          tag,
-          url: `https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-${name}.srs`,
-        });
+        if (geoCache?.tags.includes(tag)) {
+          ruleSets.set(tag, {
+            tag,
+            type: "local",
+            format: "binary",
+            path: `${geoCache.dir}\\${tag}.srs`,
+          });
+        } else {
+          ruleSets.set(tag, {
+            tag,
+            url: `https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-${name}.srs`,
+          });
+        }
         matchedRuleSets.push(tag);
       }
       continue;
@@ -107,7 +133,8 @@ function pushParsedRuleGroup(
 
 export function buildSingBoxTunBridgeConfig(
   settings: AppSettings,
-  serverAddress: string
+  serverAddress: string,
+  geoCache?: GeoCacheInfo
 ): string {
   const dnsRemoteIp =
     settings.dnsServer === "system"
@@ -120,7 +147,7 @@ export function buildSingBoxTunBridgeConfig(
     ...(settings.sniffing !== false ? [{ action: "sniff" }] : []),
     { process_name: ["xray.exe", "67_VPN_Client.exe"], outbound: "direct" },
   ];
-  const ruleSets = new Map<string, { tag: string; url: string }>();
+  const ruleSets = new Map<string, Record<string, unknown>>();
 
   const activeProfile = settings.routingProfiles?.find(
     (p) => p.id === settings.activeProfileId
@@ -136,9 +163,9 @@ export function buildSingBoxTunBridgeConfig(
       | "direct"
     )[];
     for (const kind of order) {
-      if (kind === "direct") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.directRules, "direct");
-      if (kind === "proxy") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.proxyRules, "proxy");
-      if (kind === "block") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.blockRules, "block");
+      if (kind === "direct") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.directRules, "direct", geoCache);
+      if (kind === "proxy") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.proxyRules, "proxy", geoCache);
+      if (kind === "block") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.blockRules, "block", geoCache);
     }
   } else if (settings.routingMode === "bypass_lan") {
     routeRules.push({ ip_is_private: true, outbound: "direct" });
@@ -174,6 +201,10 @@ export function buildSingBoxTunBridgeConfig(
       experimental: {
         clash_api: {
           external_controller: "127.0.0.1:9090",
+        },
+        cache_file: {
+          enabled: true,
+          store_fakeip: true,
         },
       },
       dns: {
@@ -219,13 +250,22 @@ export function buildSingBoxTunBridgeConfig(
         default_domain_resolver: "dns-local",
         ...(ruleSets.size > 0
           ? {
-              rule_set: Array.from(ruleSets.values()).map((rs) => ({
-                tag: rs.tag,
-                type: "remote",
-                format: "binary",
-                url: rs.url,
-                download_detour: "proxy",
-              })),
+              rule_set: Array.from(ruleSets.values()).map((rs) =>
+                rs.type === "local"
+                  ? {
+                      tag: rs.tag,
+                      type: "local",
+                      format: "binary",
+                      path: rs.path,
+                    }
+                  : {
+                      tag: rs.tag,
+                      type: "remote",
+                      format: "binary",
+                      url: rs.url,
+                      download_detour: "proxy",
+                    }
+              ),
             }
           : {}),
         rules: routeRules,
@@ -240,7 +280,8 @@ export function buildSingBoxTunBridgeConfig(
 function buildSingBoxConfig(
   server: ServerNode,
   mode: "tun" | "proxy",
-  settings: AppSettings
+  settings: AppSettings,
+  geoCache?: GeoCacheInfo
 ): string {
   const listenAddr = settings.allowLan ? "0.0.0.0" : "127.0.0.1";
   const inbounds: Record<string, unknown>[] = [
@@ -403,7 +444,7 @@ function buildSingBoxConfig(
     ...(settings.sniffing !== false ? [{ action: "sniff" }] : []),
     ...(mode === "tun" ? [{ process_name: ["67_VPN_Client.exe"], outbound: "direct" }] : []),
   ];
-  const ruleSets = new Map<string, { tag: string; url: string }>();
+  const ruleSets = new Map<string, Record<string, unknown>>();
   const activeProfile = settings.routingProfiles?.find(
     (p) => p.id === settings.activeProfileId
   );
@@ -418,9 +459,9 @@ function buildSingBoxConfig(
       | "direct"
     )[];
     for (const kind of order) {
-      if (kind === "direct") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.directRules, "direct");
-      if (kind === "proxy") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.proxyRules, "proxy");
-      if (kind === "block") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.blockRules, "block");
+      if (kind === "direct") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.directRules, "direct", geoCache);
+      if (kind === "proxy") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.proxyRules, "proxy", geoCache);
+      if (kind === "block") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.blockRules, "block", geoCache);
     }
   } else if (settings.routingMode === "bypass_lan") {
     routeRules.push({ ip_is_private: true, outbound: "direct" });
@@ -450,6 +491,10 @@ function buildSingBoxConfig(
         clash_api: {
           external_controller: "127.0.0.1:9090",
         },
+        cache_file: {
+          enabled: true,
+          store_fakeip: true,
+        },
       },
       dns: {
         servers: dnsServers,
@@ -463,13 +508,22 @@ function buildSingBoxConfig(
         default_domain_resolver: "dns-local",
         ...(ruleSets.size > 0
           ? {
-              rule_set: Array.from(ruleSets.values()).map((rs) => ({
-                tag: rs.tag,
-                type: "remote",
-                format: "binary",
-                url: rs.url,
-                download_detour: "proxy",
-              })),
+              rule_set: Array.from(ruleSets.values()).map((rs) =>
+                rs.type === "local"
+                  ? {
+                      tag: rs.tag,
+                      type: "local",
+                      format: "binary",
+                      path: rs.path,
+                    }
+                  : {
+                      tag: rs.tag,
+                      type: "remote",
+                      format: "binary",
+                      url: rs.url,
+                      download_detour: "proxy",
+                    }
+              ),
             }
           : {}),
         rules: routeRules,
@@ -665,7 +719,7 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
 
   const routeRules: Record<string, unknown>[] =
     settings.sniffing !== false ? [{ action: "sniff" }] : [];
-  const ruleSets = new Map<string, { tag: string; url: string }>();
+  const ruleSets = new Map<string, Record<string, unknown>>();
   const activeProfile = settings.routingProfiles?.find(
     (p) => p.id === settings.activeProfileId
   );

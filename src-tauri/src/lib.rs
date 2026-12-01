@@ -1,10 +1,12 @@
 mod core;
 
 use core::{
-    clear_logs, connect_vpn, disconnect_vpn, download_and_run_update, fetch_subscription, get_logs, get_traffic_stats,
-    check_github_update, is_admin, is_core_running, list_installed_apps, list_running_processes, load_state, pick_exe_file,
-    ping_icmp, ping_server, ping_url, read_clipboard, restart_as_admin, save_state, send_notification, set_autostart,
-    set_kill_on_exit, set_kill_switch, set_log_limit, set_minimize_to_tray, set_system_proxy, CoreManager, SharedCore,
+    clear_geo_cache, clear_logs, connect_vpn, disable_kill_switch_handle, disconnect_vpn, download_and_run_update,
+    fetch_subscription, get_geo_cache_info, get_logs, get_traffic_stats, check_github_update, is_admin,
+    is_core_running, list_installed_apps, list_running_processes, load_state, pick_exe_file, ping_icmp,
+    ping_server, ping_url, read_clipboard, restart_as_admin, save_state, save_text_file, send_notification, set_autostart,
+    set_kill_on_exit, set_kill_switch, set_log_limit, set_minimize_to_tray, set_system_proxy, sync_geo_rulesets,
+    CoreManager, SharedCore,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -100,7 +102,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(core_state)
         .setup(|app| {
-            let _ = set_kill_switch(false);
             let menu = build_tray_menu(app.handle(), false, &[], "")?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
@@ -200,15 +201,19 @@ pub fn run() {
             send_notification,
             restart_as_admin,
             check_github_update,
-            download_and_run_update
+            download_and_run_update,
+            get_geo_cache_info,
+            sync_geo_rulesets,
+            clear_geo_cache,
+            save_text_file
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 let _ = set_system_proxy(false, 10808);
-                let _ = set_kill_switch(false);
                 if let Ok(mut mgr) = core_for_exit.lock() {
+                    disable_kill_switch_handle(&mut mgr);
                     if mgr.kill_on_exit {
                         if let Some(mut child) = mgr.child.take() {
                             let _ = child.kill();

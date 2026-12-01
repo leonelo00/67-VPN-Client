@@ -1,4 +1,4 @@
-﻿use super::{assign_child_to_job, resolve_binary_path, set_job_kill_on_close, SharedCore};
+﻿use super::{assign_child_to_job, kill_processes_by_name, resolve_binary_path, set_job_kill_on_close, SharedCore};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
@@ -28,12 +28,7 @@ pub fn connect_vpn(
     }
 
     #[cfg(target_os = "windows")]
-    {
-        let mut kill_cmd = Command::new("taskkill");
-        kill_cmd.args(["/F", "/IM", "sing-box.exe", "/IM", "xray.exe"])
-            .creation_flags(0x08000000);
-        let _ = kill_cmd.output();
-    }
+    kill_processes_by_name(&["sing-box.exe", "xray.exe"]);
 
     let bin_path = resolve_binary_path(&core)?;
     let config_path = std::env::temp_dir().join("67vpn_config.json");
@@ -232,11 +227,7 @@ pub fn disconnect_vpn(state: tauri::State<'_, SharedCore>) -> Result<(), String>
     if !had_child {
         #[cfg(target_os = "windows")]
         {
-            let mut kill_cmd = Command::new("taskkill");
-            kill_cmd
-                .args(["/F", "/IM", "sing-box.exe", "/IM", "xray.exe"])
-                .creation_flags(0x08000000);
-            let _ = kill_cmd.output();
+            kill_processes_by_name(&["sing-box.exe", "xray.exe"]);
             manager.push_log("[67VPN] Фоновый туннель остановлен".to_string());
         }
     }

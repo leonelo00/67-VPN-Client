@@ -1,8 +1,5 @@
-﻿use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Command;
+﻿use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 #[tauri::command]
 pub async fn ping_server(
@@ -35,61 +32,121 @@ pub async fn ping_url(
     timeout_ms: Option<u64>,
     head_only: Option<bool>,
 ) -> Result<u64, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let secs = ((timeout_ms.unwrap_or(3000).clamp(500, 15000) + 999) / 1000).to_string();
-        let mut cmd = Command::new("curl.exe");
-        cmd.args(["-s", "-o", "NUL", "-w", "%{http_code}", "--max-time", &secs]);
-        if head_only.unwrap_or(false) {
-            cmd.arg("-I");
-        }
-        if let Some(port) = proxy_port {
-            cmd.args(["-x", &format!("socks5h://127.0.0.1:{}", port)]);
-        }
-        cmd.arg(&url);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000);
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(3000).clamp(500, 15000));
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(concat!("67VPN/", env!("CARGO_PKG_VERSION")));
 
-        let start = Instant::now();
-        let output = cmd.output().map_err(|e| format!("Curl error: {}", e))?;
-        let elapsed = start.elapsed().as_millis() as u64;
-        if !output.status.success() {
-            return Err("Timeout / Connection failed".to_string());
-        }
-        let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if code == "000" || code.is_empty() {
-            return Err("No response".to_string());
-        }
-        Ok(elapsed)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{}", port))
+            .map_err(|e| format!("Proxy error: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+
+    let client = builder.build().map_err(|e| format!("Client error: {}", e))?;
+    let start = Instant::now();
+    let req = if head_only.unwrap_or(false) {
+        client.head(&url)
+    } else {
+        client.get(&url)
+    };
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| "Timeout / Connection failed".to_string())?;
+    let elapsed = start.elapsed().as_millis() as u64;
+    if resp.status().as_u16() == 0 {
+        return Err("No response".to_string());
+    }
+    Ok(elapsed.max(1))
 }
 
 #[tauri::command]
 pub async fn ping_icmp(address: String, timeout_ms: Option<u64>) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let ms_str = timeout_ms.unwrap_or(2000).clamp(300, 10000).to_string();
-        let mut cmd = Command::new("ping.exe");
-        cmd.args(["-n", "1", "-w", &ms_str, &address]);
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000);
+        {
+            use std::ffi::c_void;
+            let ms = timeout_ms.unwrap_or(2000).clamp(300, 10000) as u32;
+            let addr_str = format!("{}:0", address);
+            let ip_v4 = addr_str
+                .to_socket_addrs()
+                .map_err(|e| format!("DNS error: {}", e))?
+                .find_map(|sa| match sa.ip() {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .ok_or_else(|| "No IPv4 address resolved".to_string())?;
 
-        let start = Instant::now();
-        let output = cmd.output().map_err(|e| format!("Ping error: {}", e))?;
-        let elapsed = start.elapsed().as_millis() as u64;
-        if !output.status.success() {
-            return Err("ICMP timeout".to_string());
-        }
-        let out_str = String::from_utf8_lossy(&output.stdout);
-        for token in out_str.split_whitespace() {
-            if let Some(rest) = token.strip_prefix("time=").or_else(|| token.strip_prefix("время=")) {
-                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(parsed) = digits.parse::<u64>() {
-                    return Ok(parsed.max(1));
+            #[repr(C)]
+            struct IpOptionInformation {
+                ttl: u8,
+                tos: u8,
+                flags: u8,
+                options_size: u8,
+                options_data: *mut u8,
+            }
+            #[repr(C)]
+            struct IcmpEchoReply {
+                address: u32,
+                status: u32,
+                round_trip_time: u32,
+                data_size: u16,
+                reserved: u16,
+                data: *mut c_void,
+                options: IpOptionInformation,
+            }
+            #[link(name = "iphlpapi")]
+            unsafe extern "system" {
+                fn IcmpCreateFile() -> *mut c_void;
+                fn IcmpCloseHandle(icmp_handle: *mut c_void) -> i32;
+                fn IcmpSendEcho(
+                    icmp_handle: *mut c_void,
+                    destination_address: u32,
+                    request_data: *const u8,
+                    request_size: u16,
+                    request_options: *const IpOptionInformation,
+                    reply_buffer: *mut u8,
+                    reply_size: u32,
+                    timeout: u32,
+                ) -> u32;
+            }
+
+            const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+            unsafe {
+                let handle = IcmpCreateFile();
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    return Err("ICMP init failed".to_string());
                 }
+                let payload = b"67VPN_PING";
+                let mut reply_buf = vec![0u8; std::mem::size_of::<IcmpEchoReply>() + payload.len() + 16];
+                let dest = u32::from_ne_bytes(ip_v4.octets());
+                let count = IcmpSendEcho(
+                    handle,
+                    dest,
+                    payload.as_ptr(),
+                    payload.len() as u16,
+                    std::ptr::null(),
+                    reply_buf.as_mut_ptr(),
+                    reply_buf.len() as u32,
+                    ms,
+                );
+                let _ = IcmpCloseHandle(handle);
+                if count == 0 {
+                    return Err("ICMP timeout".to_string());
+                }
+                let reply = &*(reply_buf.as_ptr() as *const IcmpEchoReply);
+                if reply.status != 0 {
+                    return Err(format!("ICMP error: {}", reply.status));
+                }
+                Ok((reply.round_trip_time as u64).max(1))
             }
         }
-        Ok(elapsed)
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (address, timeout_ms);
+            Err("ICMP only supported on Windows".to_string())
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -107,56 +164,44 @@ pub async fn fetch_subscription(
     user_agent: Option<String>,
     send_hwid: Option<bool>,
 ) -> Result<SubscriptionResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let ua = user_agent
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "67VPN/0.7.0".to_string());
-        let mut cmd = Command::new("curl.exe");
-        cmd.args(["-i", "-sL", "--max-time", "15", "-A", &ua]);
-        if send_hwid.unwrap_or(false) {
-            let hwid = format!(
-                "67vpn-{}",
-                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "win".to_string())
-            );
-            cmd.args(["-H", &format!("x-hwid: {}", hwid)]);
-        }
-        cmd.arg(&url);
+    let ua = user_agent
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "67VPN/0.9.4".to_string());
 
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(ua)
+        .build()
+        .map_err(|e| format!("Ошибка загрузки подписки: {}", e))?;
 
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Ошибка загрузки подписки: {}", e))?;
+    let mut req = client.get(&url);
+    if send_hwid.unwrap_or(false) {
+        let hwid = format!(
+            "67vpn-{}",
+            std::env::var("COMPUTERNAME").unwrap_or_else(|_| "win".to_string())
+        );
+        req = req.header("x-hwid", hwid);
+    }
 
-        if !output.status.success() {
-            return Err("Не удалось загрузить подписку".to_string());
-        }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка загрузки подписки: {}", e))?;
 
-        let raw = String::from_utf8_lossy(&output.stdout).to_string();
-        let (headers_part, body_part) = if let Some(idx) = raw.rfind("\r\n\r\n") {
-            (&raw[..idx], raw[idx + 4..].to_string())
-        } else if let Some(idx) = raw.rfind("\n\n") {
-            (&raw[..idx], raw[idx + 2..].to_string())
-        } else {
-            ("", raw)
-        };
+    if !resp.status().is_success() {
+        return Err(format!("Не удалось загрузить подписку (HTTP {})", resp.status().as_u16()));
+    }
 
-        let mut userinfo = None;
-        for line in headers_part.lines() {
-            let lower = line.to_lowercase();
-            if lower.starts_with("subscription-userinfo:") {
-                if let Some((_, val)) = line.split_once(':') {
-                    userinfo = Some(val.trim().to_string());
-                }
-            }
-        }
+    let userinfo = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
 
-        Ok(SubscriptionResponse {
-            body: body_part,
-            userinfo,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Ошибка чтения подписки: {}", e))?;
+
+    Ok(SubscriptionResponse { body, userinfo })
 }

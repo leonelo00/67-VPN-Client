@@ -27,7 +27,11 @@ import {
   defaultSettings,
 } from "./components/SettingsPage";
 import { SubscriptionGroup, ServerNode } from "./utils/parser";
-import { buildCoreConfig, buildSingBoxTunBridgeConfig } from "./utils/configBuilder";
+import {
+  buildCoreConfig,
+  buildSingBoxTunBridgeConfig,
+  GeoCacheInfo,
+} from "./utils/configBuilder";
 import { APP_VERSION } from "./version";
 import { MarkdownText } from "./components/MarkdownText";
 import logoImg from "./assets/logo.jpg";
@@ -334,8 +338,9 @@ function MainApp() {
       url: string;
       changelog: string;
     }>("check_github_update", {
-      repo: "leonelo00/67-VPN-Client",
-      currentVersion: "0.9.0",
+      repo: settings.githubRepo || "leonelo00/67-VPN-Client",
+      currentVersion: APP_VERSION,
+      includePrerelease: !!settings.includePrerelease,
     })
       .then((res) => {
         if (res.has_update) {
@@ -465,11 +470,13 @@ function MainApp() {
     }
 
     try {
+      const geoCache = await invoke<GeoCacheInfo>("get_geo_cache_info").catch(() => undefined);
       const configJson = buildCoreConfig(
         chosenCore,
         selectedServer,
         mode,
-        settings
+        settings,
+        geoCache
       );
       const useTunBridge = chosenCore === "xray" && mode === "tun";
       await invoke("connect_vpn", {
@@ -477,7 +484,7 @@ function MainApp() {
         configJson,
         auxCore: useTunBridge ? "sing-box" : null,
         auxConfigJson: useTunBridge
-          ? buildSingBoxTunBridgeConfig(settings, selectedServer.address)
+          ? buildSingBoxTunBridgeConfig(settings, selectedServer.address, geoCache)
           : null,
         killOnExit: settings.killChildrenOnExit !== false,
       });

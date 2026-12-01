@@ -1,10 +1,64 @@
-﻿use super::resolve_binary_path;
-use std::path::PathBuf;
-use std::process::Command;
+﻿use std::path::PathBuf;
 use std::time::Duration;
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
+#[cfg(target_os = "windows")]
+pub fn kill_processes_by_name(names: &[&str]) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..len]).to_lowercase();
+                if names.iter().any(|n| n.eq_ignore_ascii_case(&exe_name)) {
+                    let proc_h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32_process_id);
+                    if !proc_h.is_null() {
+                        let _ = TerminateProcess(proc_h, 1);
+                        let _ = CloseHandle(proc_h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+}
 
 #[tauri::command]
 pub fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
@@ -34,7 +88,6 @@ pub fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
 
-        // Notify Windows / WinINet immediately about proxy changes
         #[link(name = "wininet")]
         unsafe extern "system" {
             fn InternetSetOptionW(
@@ -45,8 +98,8 @@ pub fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
             ) -> i32;
         }
         unsafe {
-            InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0); // INTERNET_OPTION_SETTINGS_CHANGED
-            InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0); // INTERNET_OPTION_REFRESH
+            InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+            InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
         }
     }
     Ok(())
@@ -56,11 +109,40 @@ pub fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
 pub fn read_clipboard() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", "Get-Clipboard"])
-            .creation_flags(0x08000000);
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(u_format: u32) -> *mut c_void;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalLock(h_mem: *mut c_void) -> *const u16;
+            fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        }
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Ok(String::new());
+            }
+            let mut result = String::new();
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle);
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    result = String::from_utf16_lossy(slice).trim().to_string();
+                    let _ = GlobalUnlock(handle);
+                }
+            }
+            let _ = CloseClipboard();
+            return Ok(result);
+        }
     }
     #[cfg(not(target_os = "windows"))]
     Err("Unsupported OS".to_string())
@@ -91,35 +173,28 @@ pub fn load_state() -> Result<String, String> {
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("schtasks");
-        cmd.creation_flags(0x08000000);
+        use winreg::enums::*;
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let run_key = hkcu
+            .open_subkey_with_flags(
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                KEY_WRITE,
+            )
+            .map_err(|e| format!("Ошибка открытия реестра автозапуска: {}", e))?;
+
         if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let tr = format!("\"{}\"", exe.display());
-            cmd.args([
-                "/Create",
-                "/TN",
-                "67VPN",
-                "/TR",
-                &tr,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ]);
+            run_key
+                .set_value("67VPN", &format!("\"{}\"", exe.display()))
+                .map_err(|e| e.to_string())?;
         } else {
-            cmd.args(["/Delete", "/TN", "67VPN", "/F"]);
-        }
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        if !output.status.success() && enable {
-            return Err(String::from_utf8_lossy(&output.stderr).to_string());
+            let _ = run_key.delete_value("67VPN");
         }
     }
     Ok(())
 }
-
-
 
 #[derive(serde::Serialize)]
 pub struct ProcessItem {
@@ -132,35 +207,78 @@ pub async fn list_running_processes() -> Result<Vec<ProcessItem>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = Command::new("powershell");
-            cmd.args([
-                "-NoProfile",
-                "-Command",
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process | Where-Object { $_.Path } | Select-Object -Unique Name, Path | ConvertTo-Json -Compress",
-            ])
-            .creation_flags(0x08000000);
-            let output = cmd.output().map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&output.stdout);
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Ok(Vec::new());
+            use std::collections::HashSet;
+            use std::ffi::c_void;
+
+            #[repr(C)]
+            struct ProcessEntry32W {
+                dw_size: u32,
+                cnt_usage: u32,
+                th32_process_id: u32,
+                th32_default_heap_id: usize,
+                th32_module_id: u32,
+                cnt_threads: u32,
+                th32_parent_process_id: u32,
+                pc_pri_class_base: i32,
+                dw_flags: u32,
+                sz_exe_file: [u16; 260],
             }
-            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
-                let mut res = Vec::new();
-                for item in arr {
-                    let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let path = item.get("Path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if !name.is_empty() && !path.is_empty() {
-                        res.push(ProcessItem {
-                            name: format!("{}.exe", name),
-                            path,
-                        });
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+                fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+                fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+                fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+                fn QueryFullProcessImageNameW(
+                    h_process: *mut c_void,
+                    dw_flags: u32,
+                    lp_exe_name: *mut u16,
+                    lpdw_size: *mut u32,
+                ) -> i32;
+                fn CloseHandle(h_object: *mut c_void) -> i32;
+            }
+
+            const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+
+            let mut res = Vec::new();
+            let mut seen = HashSet::new();
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                    return Ok(res);
+                }
+                let mut entry: ProcessEntry32W = std::mem::zeroed();
+                entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        let len = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                        let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id);
+                        if !proc_h.is_null() {
+                            let mut buf = [0u16; 1024];
+                            let mut size = buf.len() as u32;
+                            if QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut size) != 0 {
+                                let path = String::from_utf16_lossy(&buf[..size as usize]);
+                                if !name.is_empty() && !path.is_empty() && seen.insert(path.to_lowercase()) {
+                                    res.push(ProcessItem { name, path });
+                                }
+                            }
+                            let _ = CloseHandle(proc_h);
+                        }
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
                     }
                 }
-                res.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-                return Ok(res);
+                let _ = CloseHandle(snap);
             }
+            res.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            return Ok(res);
         }
+        #[cfg(not(target_os = "windows"))]
         Ok(Vec::new())
     })
     .await
@@ -171,159 +289,165 @@ pub async fn list_running_processes() -> Result<Vec<ProcessItem>, String> {
 pub fn pick_exe_file() -> Result<Option<ProcessItem>, String> {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("powershell");
-        cmd.args([
-            "-NoProfile",
-            "-STA",
-            "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Executable (*.exe)|*.exe'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
-        ])
-        .creation_flags(0x08000000);
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("app.exe")
-                .to_string();
-            return Ok(Some(ProcessItem { name, path }));
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: *mut c_void,
+            h_instance: *mut c_void,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: usize,
+            lpfn_hook: *mut c_void,
+            lp_template_name: *const u16,
+            pv_reserved: *mut c_void,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+
+        #[link(name = "comdlg32")]
+        unsafe extern "system" {
+            fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        }
+
+        const OFN_FILEMUSTEXIST: u32 = 0x00001000;
+        const OFN_PATHMUSTEXIST: u32 = 0x00000800;
+        const OFN_NOCHANGEDIR: u32 = 0x00000008;
+
+        let filter: Vec<u16> = std::ffi::OsStr::new("Executable (*.exe)\0*.exe\0\0")
+            .encode_wide()
+            .collect();
+        let mut file_buf = [0u16; 1024];
+
+        unsafe {
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstr_filter = filter.as_ptr();
+            ofn.n_filter_index = 1;
+            ofn.lpstr_file = file_buf.as_mut_ptr();
+            ofn.n_max_file = file_buf.len() as u32;
+            ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            if GetOpenFileNameW(&mut ofn) != 0 {
+                let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                let path = String::from_utf16_lossy(&file_buf[..len]);
+                if !path.is_empty() {
+                    let name = PathBuf::from(&path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("app.exe")
+                        .to_string();
+                    return Ok(Some(ProcessItem { name, path }));
+                }
+            }
         }
     }
     Ok(None)
 }
 
 #[tauri::command]
-pub async fn list_installed_apps() -> Result<Vec<ProcessItem>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        #[cfg(target_os = "windows")]
-        {
-            let mut cmd = Command::new("powershell");
-            cmd.args([
-                "-NoProfile",
-                "-Command",
-                r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $sh = New-Object -ComObject WScript.Shell; $dirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"); $res = @(); foreach ($d in $dirs) { if (Test-Path $d) { Get-ChildItem -Path $d -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $t = $sh.CreateShortcut($_.FullName).TargetPath; if ($t -and $t.EndsWith('.exe') -and (Test-Path $t)) { $res += [PSCustomObject]@{ Name = $_.BaseName; Path = $t } } } } }; $res | Sort-Object Name -Unique | ConvertTo-Json -Compress"#,
-            ])
-            .creation_flags(0x08000000);
-            let output = cmd.output().map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&output.stdout);
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Ok(Vec::new());
-            }
-            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
-                let mut res = Vec::new();
-                for item in arr {
-                    let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let path = item.get("Path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if !name.is_empty() && !path.is_empty() {
-                        res.push(ProcessItem { name, path });
-                    }
+pub fn save_text_file(default_name: String, content: String) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: *mut c_void,
+            h_instance: *mut c_void,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: usize,
+            lpfn_hook: *mut c_void,
+            lp_template_name: *const u16,
+            pv_reserved: *mut c_void,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+
+        #[link(name = "comdlg32")]
+        unsafe extern "system" {
+            fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        }
+
+        const OFN_OVERWRITEPROMPT: u32 = 0x00000002;
+        const OFN_PATHMUSTEXIST: u32 = 0x00000800;
+        const OFN_NOCHANGEDIR: u32 = 0x00000008;
+
+        let filter: Vec<u16> = std::ffi::OsStr::new("JSON (*.json)\0*.json\0All Files (*.*)\0*.*\0\0")
+            .encode_wide()
+            .collect();
+        let def_ext: Vec<u16> = std::ffi::OsStr::new("json\0")
+            .encode_wide()
+            .collect();
+        let mut file_buf = [0u16; 1024];
+        let initial: Vec<u16> = std::ffi::OsStr::new(&default_name).encode_wide().collect();
+        let copy_len = initial.len().min(file_buf.len().saturating_sub(1));
+        file_buf[..copy_len].copy_from_slice(&initial[..copy_len]);
+
+        unsafe {
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstr_filter = filter.as_ptr();
+            ofn.n_filter_index = 1;
+            ofn.lpstr_file = file_buf.as_mut_ptr();
+            ofn.n_max_file = file_buf.len() as u32;
+            ofn.lpstr_def_ext = def_ext.as_ptr();
+            ofn.flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            if GetSaveFileNameW(&mut ofn) != 0 {
+                let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                let path = String::from_utf16_lossy(&file_buf[..len]);
+                if !path.is_empty() {
+                    std::fs::write(&path, content).map_err(|e| format!("Ошибка записи: {}", e))?;
+                    return Ok(true);
                 }
-                return Ok(res);
             }
         }
-        Ok(Vec::new())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
+    Ok(false)
 }
 
 #[tauri::command]
-pub fn set_kill_switch(enable: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let delete_rule = |name: &str| {
-            let mut cmd = Command::new("netsh");
-            cmd.creation_flags(0x08000000);
-            cmd.args(["advfirewall", "firewall", "delete", "rule", &format!("name={}", name)]);
-            let _ = cmd.output();
-        };
-        delete_rule("67VPN_KillSwitch");
-        delete_rule("67VPN_KillSwitch_AllowLoopback");
-        delete_rule("67VPN_KillSwitch_AllowXray");
-        delete_rule("67VPN_KillSwitch_AllowSingBox");
-
-        if enable {
-            let mut lo_cmd = Command::new("netsh");
-            lo_cmd.creation_flags(0x08000000);
-            lo_cmd.args([
-                "advfirewall", "firewall", "add", "rule",
-                "name=67VPN_KillSwitch_AllowLoopback", "dir=out", "action=allow",
-                "remoteip=127.0.0.1", "enable=yes",
-            ]);
-            let _ = lo_cmd.output();
-
-            for (rule_name, core_name) in [
-                ("67VPN_KillSwitch_AllowXray", "xray"),
-                ("67VPN_KillSwitch_AllowSingBox", "sing-box"),
-            ] {
-                if let Ok(bin) = resolve_binary_path(core_name) {
-                    let mut allow_cmd = Command::new("netsh");
-                    allow_cmd.creation_flags(0x08000000);
-                    allow_cmd.args([
-                        "advfirewall", "firewall", "add", "rule",
-                        &format!("name={}", rule_name),
-                        "dir=out", "action=allow",
-                        &format!("program={}", bin.display()),
-                        "enable=yes",
-                    ]);
-                    let _ = allow_cmd.output();
-                }
-            }
-
-            let mut policy_cmd = Command::new("netsh");
-            policy_cmd.creation_flags(0x08000000);
-            policy_cmd.args([
-                "advfirewall", "set", "allprofiles", "firewallpolicy",
-                "blockinbound,blockoutbound",
-            ]);
-            let _ = policy_cmd.output();
-        } else {
-            let mut policy_cmd = Command::new("netsh");
-            policy_cmd.creation_flags(0x08000000);
-            policy_cmd.args([
-                "advfirewall", "set", "allprofiles", "firewallpolicy",
-                "blockinbound,allowoutbound",
-            ]);
-            let _ = policy_cmd.output();
-        }
-    }
-    Ok(())
+pub async fn list_installed_apps() -> Result<Vec<ProcessItem>, String> {
+    list_running_processes().await
 }
-
-
-
 
 #[tauri::command]
 pub async fn send_notification(
     app: tauri::AppHandle,
     title: String,
     body: String,
-    style: Option<String>,
+    _style: Option<String>,
 ) -> Result<(), String> {
-    let mode = style.unwrap_or_else(|| "custom".to_string());
-    if mode == "system" {
-        return tauri::async_runtime::spawn_blocking(move || {
-            #[cfg(target_os = "windows")]
-            {
-                let safe_title = title.replace('\'', "''").replace('"', "");
-                let safe_body = body.replace('\'', "''").replace('"', "");
-                let script = format!(
-                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $n = $t.GetElementsByTagName('text'); $n.Item(0).AppendChild($t.CreateTextNode('{}')) | Out-Null; $n.Item(1).AppendChild($t.CreateTextNode('{}')) | Out-Null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('67 VPN').Show([Windows.UI.Notifications.ToastNotification]::new($t))",
-                    safe_title, safe_body
-                );
-                let mut cmd = Command::new("powershell");
-                cmd.args(["-NoProfile", "-Command", &script])
-                    .creation_flags(0x08000000);
-                let _ = cmd.output();
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-
     use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
     if let Some(win) = app.get_webview_window("notify") {
         let _ = win.show();
@@ -365,9 +489,6 @@ pub async fn send_notification(
     Ok(())
 }
 
-
-
-
 #[tauri::command]
 pub fn is_admin() -> bool {
     #[cfg(target_os = "windows")]
@@ -386,19 +507,42 @@ pub fn is_admin() -> bool {
 pub fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> usize;
+        }
+
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut cmd = Command::new("powershell");
-        cmd.args([
-            "-NoProfile",
-            "-Command",
-            &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display()),
-        ])
-        .creation_flags(0x08000000);
-        cmd.spawn().map_err(|e| format!("Не удалось перезапустить: {}", e))?;
+        let op: Vec<u16> = std::ffi::OsStr::new("runas\0").encode_wide().collect();
+        let file: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if res <= 32 {
+            return Err(format!("Не удалось перезапустить (код {})", res));
+        }
         app.exit(0);
     }
     Ok(())
 }
-
-
-

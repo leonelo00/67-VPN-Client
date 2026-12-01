@@ -1,8 +1,12 @@
-﻿pub mod network;
+﻿pub mod geo;
+pub mod killswitch;
+pub mod network;
 pub mod runner;
 pub mod system;
 pub mod updater;
 
+pub use geo::*;
+pub use killswitch::*;
 pub use network::*;
 pub use runner::*;
 pub use system::*;
@@ -150,6 +154,7 @@ pub struct CoreManager {
     pub minimize_to_tray: bool,
     pub kill_on_exit: bool,
     pub job_handle: usize,
+    pub wfp_engine: usize,
 }
 
 impl CoreManager {
@@ -168,6 +173,7 @@ impl CoreManager {
             minimize_to_tray: true,
             kill_on_exit: true,
             job_handle,
+            wfp_engine: 0,
         }
     }
 
