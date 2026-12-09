@@ -155,6 +155,7 @@ pub struct CoreManager {
     pub kill_on_exit: bool,
     pub job_handle: usize,
     pub wfp_engine: usize,
+    pub pending_deep_link: Option<String>,
 }
 
 impl CoreManager {
@@ -174,6 +175,7 @@ impl CoreManager {
             kill_on_exit: true,
             job_handle,
             wfp_engine: 0,
+            pending_deep_link: None,
         }
     }
 

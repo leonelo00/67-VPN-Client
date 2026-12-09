@@ -74,6 +74,10 @@ export interface AppSettings {
 
   // 3. Обход DPI и стабильность
   watchdog: boolean;
+  watchdogHealthcheck?: boolean;
+  watchdogHealthcheckIntervalSec?: number;
+  autoFailover?: boolean;
+  seamlessSwitch?: boolean;
   killSwitch: boolean;
   tlsFragment: boolean;
   tlsFragmentPackets: string;
@@ -146,6 +150,10 @@ export const defaultSettings: AppSettings = {
   pingUrl: "https://www.gstatic.com/generate_204",
   pingTimeoutMs: 2000,
   watchdog: true,
+  watchdogHealthcheck: true,
+  watchdogHealthcheckIntervalSec: 20,
+  autoFailover: false,
+  seamlessSwitch: false,
   killSwitch: false,
   tlsFragment: false,
   tlsFragmentPackets: "tlshello",
@@ -592,6 +600,46 @@ export function SettingsPage({
               desc="Перезапускать ядро при неожиданном обрыве"
               checked={settings.watchdog}
               onToggle={(v) => update("watchdog", v)}
+            />
+            <Toggle
+              label="Умная проверка туннеля (Healthcheck)"
+              desc="Проверять реальный отклик через туннель (ловит зависание XHTTP/сессии)"
+              checked={settings.watchdogHealthcheck !== false}
+              onToggle={(v) => update("watchdogHealthcheck", v)}
+            />
+            {settings.watchdogHealthcheck !== false && (
+              <div className="settings-card">
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>Интервал проверки (сек)</div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    Как часто проверять отклик через туннель (1–3600 сек)
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={3600}
+                  className="search-input"
+                  style={{ width: 96, padding: "6px 10px", textAlign: "right" }}
+                  value={settings.watchdogHealthcheckIntervalSec ?? 20}
+                  onChange={(e) => {
+                    const val = Math.max(1, Math.min(3600, Number(e.target.value) || 20));
+                    update("watchdogHealthcheckIntervalSec", val);
+                  }}
+                />
+              </div>
+            )}
+            <Toggle
+              label="Auto-Failover (автопереключение сервера)"
+              desc="При сбое туннеля автоматически переключаться на другой сервер из списка"
+              checked={!!settings.autoFailover}
+              onToggle={(v) => update("autoFailover", v)}
+            />
+            <Toggle
+              label="Бесшовное переключение серверов (Clash API)"
+              desc="Менять узлы нативного sing-box без перезапуска ядра и разрыва TUN"
+              checked={!!settings.seamlessSwitch}
+              onToggle={(v) => update("seamlessSwitch", v)}
             />
             <Toggle
               label="Kill Switch"

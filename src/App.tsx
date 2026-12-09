@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { ServersPage } from "./components/ServersPage";
+import { FlagText } from "./components/FlagText";
 import { LogsPage } from "./components/LogsPage";
 import { StatsPage, SpeedPoint } from "./components/StatsPage";
 import {
@@ -358,7 +359,7 @@ function MainApp() {
         Promise.all(
           withUrl.map(async (g) => {
             try {
-              const res = await invoke<{ body: string; userinfo?: string | null }>(
+              const res = await invoke<import("./utils/parser").SubscriptionFetchResult>(
                 "fetch_subscription",
                 {
                   url: g.url,
@@ -366,19 +367,10 @@ function MainApp() {
                   sendHwid: !!settings.subSendHwid,
                 }
               );
-              let decoded = res.body.trim();
-              if (!decoded.includes("://")) {
-                try {
-                  decoded = atob(decoded);
-                } catch {}
-              }
-              const { parseProxyUri } = await import("./utils/parser");
-              const parsed = decoded
-                .split(/\r?\n/)
-                .map((l) => parseProxyUri(l.trim()))
-                .filter((n): n is ServerNode => n !== null);
+              const { parseSubscriptionResponse } = await import("./utils/parser");
+              const { servers: parsed, meta } = parseSubscriptionResponse(res, g.name);
               if (parsed.length > 0) {
-                return { ...g, updatedAt: "только что", servers: parsed };
+                return { ...g, ...meta, updatedAt: "только что", servers: parsed };
               }
             } catch {}
             return g;
@@ -400,26 +392,20 @@ function MainApp() {
       const withUrl = groups.filter((g) => g.url);
       for (const g of withUrl) {
         try {
-          const res = await invoke<{ body: string }>("fetch_subscription", {
-            url: g.url,
-            userAgent: settings.subUserAgent || null,
-            sendHwid: !!settings.subSendHwid,
-          });
-          let decoded = res.body.trim();
-          if (!decoded.includes("://")) {
-            try {
-              decoded = atob(decoded);
-            } catch {}
-          }
-          const { parseProxyUri } = await import("./utils/parser");
-          const parsed = decoded
-            .split(/\r?\n/)
-            .map((l) => parseProxyUri(l.trim()))
-            .filter((n): n is ServerNode => n !== null);
+          const res = await invoke<import("./utils/parser").SubscriptionFetchResult>(
+            "fetch_subscription",
+            {
+              url: g.url,
+              userAgent: settings.subUserAgent || null,
+              sendHwid: !!settings.subSendHwid,
+            }
+          );
+          const { parseSubscriptionResponse } = await import("./utils/parser");
+          const { servers: parsed, meta } = parseSubscriptionResponse(res, g.name);
           if (parsed.length > 0) {
             setGroups((prev) =>
               prev.map((x) =>
-                x.id === g.id ? { ...x, updatedAt: "только что", servers: parsed } : x
+                x.id === g.id ? { ...x, ...meta, updatedAt: "только что", servers: parsed } : x
               )
             );
           }
@@ -428,6 +414,106 @@ function MainApp() {
     }, ms);
     return () => clearInterval(id);
   }, [loaded, settings.subAutoUpdate, settings.subUpdateHours]);
+
+  const handleDeepLinkRef = useRef<(uri: string) => void>(() => {});
+  handleDeepLinkRef.current = async (rawUri: string) => {
+    try {
+      const url = new URL(rawUri);
+      const action = (url.hostname || url.pathname.replace(/^\/+/, "")).toLowerCase();
+      if (action === "sub" || action === "import" || action === "install-config") {
+        const subUrl = url.searchParams.get("url");
+        if (!subUrl) return;
+        const customName = url.searchParams.get("name") || undefined;
+        const res = await invoke<import("./utils/parser").SubscriptionFetchResult>(
+          "fetch_subscription",
+          {
+            url: subUrl,
+            userAgent: settings.subUserAgent || null,
+            sendHwid: !!settings.subSendHwid,
+          }
+        );
+        const { parseSubscriptionResponse } = await import("./utils/parser");
+        const { servers: parsed, meta } = parseSubscriptionResponse(res, customName || "Подписка");
+        if (parsed.length > 0) {
+          setGroups((prev) => {
+            const existing = prev.find((g) => g.url === subUrl);
+            if (existing) {
+              return prev.map((g) =>
+                g.id === existing.id
+                  ? { ...g, ...meta, updatedAt: "только что", servers: parsed }
+                  : g
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: crypto.randomUUID(),
+                name: meta.name || customName || "Подписка",
+                url: subUrl,
+                updatedAt: "только что",
+                ...meta,
+                servers: parsed,
+              },
+            ];
+          });
+          setActiveTab("servers");
+          showToast(`Подписка импортирована (${parsed.length} серверов)`);
+          notifyUser("sub", "Подписка импортирована", `${meta.name || customName || "67 VPN"}`);
+        }
+      } else if (action === "add" || action === "server") {
+        const link = url.searchParams.get("link") || url.searchParams.get("uri");
+        if (!link) return;
+        const { parseProxyUri } = await import("./utils/parser");
+        const node = parseProxyUri(link);
+        if (node) {
+          setGroups((prev) => {
+            const manual = prev.find((g) => g.id === "manual" || !g.url);
+            if (manual) {
+              return prev.map((g) =>
+                g.id === manual.id ? { ...g, servers: [...g.servers, node] } : g
+              );
+            }
+            return [
+              ...prev,
+              { id: "manual", name: "Мои серверы", updatedAt: "только что", servers: [node] },
+            ];
+          });
+          setSelectedServer(node);
+          setActiveTab("servers");
+          showToast(`Добавлен сервер: ${node.name}`);
+        }
+      } else if (action === "routing") {
+        const data = url.searchParams.get("data");
+        if (!data) return;
+        const { importRoutingProfile } = await import("./utils/routingProfiles");
+        const profile = importRoutingProfile(data);
+        setSettings((prev) => ({
+          ...prev,
+          routingProfiles: [...(prev.routingProfiles || []), profile],
+          activeProfileId: profile.id,
+        }));
+        setActiveTab("settings");
+        showToast(`Импортирован профиль: ${profile.name}`);
+      }
+    } catch {
+      showToast("Некорректная ссылка vpn67://");
+    }
+  };
+
+  useEffect(() => {
+    if (!loaded) return;
+    invoke<string | null>("take_pending_deep_link")
+      .then((uri) => {
+        if (uri) handleDeepLinkRef.current(uri);
+      })
+      .catch(() => {});
+    const unlisten = listen<string>("deep-link", (event) => {
+      handleDeepLinkRef.current(event.payload);
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [loaded]);
 
   useEffect(() => {
     const unlisten = listen<string>("tray-action", (event) => {
@@ -450,14 +536,18 @@ function MainApp() {
     return () => clearInterval(id);
   }, [activeTab]);
 
-  const connectServer = async () => {
+  const activeCoreRef = useRef<"sing-box" | "xray">("sing-box");
+  const healthFailCountRef = useRef(0);
+
+  const connectServer = async (overrideServer?: ServerNode) => {
+    const targetServer = overrideServer || selectedServer;
     setConnectError(null);
-    const isXhttp = selectedServer.transport === "XHTTP";
+    const isXhttp = targetServer.transport === "XHTTP";
     const chosenCore =
       core === "auto"
         ? isXhttp
           ? "xray"
-          : mode === "tun" || selectedServer.protocol === "HY2"
+          : mode === "tun" || targetServer.protocol === "HY2"
           ? "sing-box"
           : "xray"
         : core;
@@ -471,12 +561,21 @@ function MainApp() {
 
     try {
       const geoCache = await invoke<GeoCacheInfo>("get_geo_cache_info").catch(() => undefined);
+      const serverIps =
+        mode === "tun"
+          ? await invoke<string[]>("resolve_host_ips", {
+              host: targetServer.address,
+            }).catch(() => [])
+          : [];
+      const allServers = groups.flatMap((g) => g.servers);
       const configJson = buildCoreConfig(
         chosenCore,
-        selectedServer,
+        targetServer,
         mode,
         settings,
-        geoCache
+        geoCache,
+        serverIps,
+        allServers
       );
       const useTunBridge = chosenCore === "xray" && mode === "tun";
       await invoke("connect_vpn", {
@@ -484,10 +583,12 @@ function MainApp() {
         configJson,
         auxCore: useTunBridge ? "sing-box" : null,
         auxConfigJson: useTunBridge
-          ? buildSingBoxTunBridgeConfig(settings, selectedServer.address, geoCache)
+          ? buildSingBoxTunBridgeConfig(settings, targetServer.address, geoCache, serverIps)
           : null,
         killOnExit: settings.killChildrenOnExit !== false,
       });
+      activeCoreRef.current = chosenCore;
+      healthFailCountRef.current = 0;
       if (mode === "proxy") {
         const httpPort =
           chosenCore === "xray" ? settings.localPort + 1 : settings.localPort;
@@ -502,7 +603,7 @@ function MainApp() {
       }
       setConnected(true);
       showToast(`Подключено (${chosenCore})`);
-      notifyUser("connect", "67 VPN подключён", `${selectedServer.name} (${chosenCore})`);
+      notifyUser("connect", "67 VPN подключён", `${targetServer.name} (${chosenCore})`);
     } catch (err) {
       const msg = String(err);
       if (
@@ -576,26 +677,121 @@ function MainApp() {
     }
   };
 
-  const watchdogActionsRef = useRef({ disconnectServer, connectServer, notifyUser });
-  watchdogActionsRef.current = { disconnectServer, connectServer, notifyUser };
+  const watchdogActionsRef = useRef({
+    disconnectServer,
+    connectServer,
+    notifyUser,
+    setSelectedServer,
+  });
+  watchdogActionsRef.current = {
+    disconnectServer,
+    connectServer,
+    notifyUser,
+    setSelectedServer,
+  };
+  const isRecoveringRef = useRef(false);
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
 
   useEffect(() => {
     if (!connected || !settings.watchdog) return;
-    const id = setInterval(async () => {
-      const running = await invoke<boolean>("is_core_running").catch(() => true);
-      if (!running) {
-        showToast("Ядро упало — переподключение...");
-        watchdogActionsRef.current.notifyUser(
-          "watchdog",
-          "Watchdog: сбой ядра",
-          "Выполняется автопереподключение..."
-        );
+
+    const triggerRecovery = async (reasonTitle: string, reasonBody: string) => {
+      if (isRecoveringRef.current) return;
+      isRecoveringRef.current = true;
+      try {
+        healthFailCountRef.current = 0;
+        watchdogActionsRef.current.notifyUser("watchdog", reasonTitle, reasonBody);
+
+        if (settings.autoFailover) {
+          const all = groupsRef.current.flatMap((g) => g.servers);
+          const candidates = all.filter(
+            (s) => s.id !== selectedServer.id && s.rawUri && s.rawUri.includes("://")
+          );
+          if (candidates.length > 0) {
+            candidates.sort((a, b) => (a.ping ?? 9999) - (b.ping ?? 9999));
+            const next = candidates[0];
+            watchdogActionsRef.current.setSelectedServer(next);
+            if (
+              settings.seamlessSwitch &&
+              activeCoreRef.current === "sing-box" &&
+              next.transport !== "XHTTP"
+            ) {
+              try {
+                await invoke("clash_select_proxy", {
+                  group: "proxy",
+                  proxy: `node-${next.id}`,
+                });
+                showToast(`Failover: ${next.name}`);
+                return;
+              } catch {
+                // fallback to full reconnect
+              }
+            }
+            showToast(`Failover -> ${next.name}`);
+            await watchdogActionsRef.current.disconnectServer();
+            await watchdogActionsRef.current.connectServer(next);
+            return;
+          }
+        }
+
+        showToast("Сбой туннеля: переподключение...");
         await watchdogActionsRef.current.disconnectServer();
         await watchdogActionsRef.current.connectServer();
+      } finally {
+        isRecoveringRef.current = false;
+      }
+    };
+
+    const crashId = setInterval(async () => {
+      const running = await invoke<boolean>("is_core_running").catch(() => true);
+      if (!running) {
+        await triggerRecovery("Watchdog: сбой ядра", "Выполняется автопереподключение...");
       }
     }, 3000);
-    return () => clearInterval(id);
-  }, [connected, settings.watchdog]);
+
+    const intervalSec = Math.max(
+      1,
+      Math.min(3600, Number(settings.watchdogHealthcheckIntervalSec) || 20)
+    );
+    const healthId =
+      settings.watchdogHealthcheck !== false
+        ? setInterval(async () => {
+            try {
+              await invoke<number>("ping_url", {
+                url: settings.pingUrl || "https://www.gstatic.com/generate_204",
+                proxyPort: settings.localPort,
+                timeoutMs: 5000,
+                headOnly: true,
+              });
+              healthFailCountRef.current = 0;
+            } catch {
+              healthFailCountRef.current += 1;
+              if (healthFailCountRef.current >= 3) {
+                await triggerRecovery(
+                  "Watchdog: туннель не отвечает",
+                  "Переподключение или переключение узла..."
+                );
+              }
+            }
+          }, intervalSec * 1000)
+        : null;
+
+    return () => {
+      clearInterval(crashId);
+      if (healthId) clearInterval(healthId);
+    };
+  }, [
+    connected,
+    settings.watchdog,
+    settings.watchdogHealthcheck,
+    settings.watchdogHealthcheckIntervalSec,
+    settings.autoFailover,
+    settings.seamlessSwitch,
+    settings.localPort,
+    settings.pingUrl,
+    selectedServer.id,
+  ]);
 
   useEffect(() => {
     if (!connected) {
@@ -793,7 +989,7 @@ function MainApp() {
               >
                 <div className="server-info">
                   <div>
-                    <div className="server-name">{selectedServer.name}</div>
+                    <div className="server-name"><FlagText text={selectedServer.name} /></div>
                     {selectedServer.id && (
                       <div className="badges">
                         <span className="badge badge-vless">
@@ -995,8 +1191,24 @@ function MainApp() {
             pingTimeoutMs={settings.pingTimeoutMs}
             pingMethod={settings.pingMethod}
             onNotify={notifyUser}
-            onSelectServer={(s) => {
+            onSelectServer={async (s) => {
               setSelectedServer(s);
+              if (
+                connected &&
+                settings.seamlessSwitch &&
+                activeCoreRef.current === "sing-box" &&
+                s.transport !== "XHTTP"
+              ) {
+                try {
+                  await invoke("clash_select_proxy", {
+                    group: "proxy",
+                    proxy: `node-${s.id}`,
+                  });
+                  showToast(`Переключено на ${s.name}`);
+                } catch {
+                  // fallback: user can reconnect manually
+                }
+              }
               setActiveTab("home");
             }}
           />

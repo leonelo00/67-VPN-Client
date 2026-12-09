@@ -12,7 +12,9 @@ export function buildCoreConfig(
   server: ServerNode,
   mode: "tun" | "proxy",
   settings: AppSettings,
-  geoCache?: GeoCacheInfo
+  geoCache?: GeoCacheInfo,
+  serverIps?: string[],
+  allServers?: ServerNode[]
 ): string {
   if (server.rawUri?.startsWith("raw-json://")) {
     return server.rawUri.slice("raw-json://".length);
@@ -23,7 +25,7 @@ export function buildCoreConfig(
     );
   }
   if (core === "sing-box") {
-    return buildSingBoxConfig(server, mode, settings, geoCache);
+    return buildSingBoxConfig(server, mode, settings, geoCache, serverIps, allServers);
   }
   return buildXrayConfig(server, settings);
 }
@@ -131,11 +133,20 @@ function pushParsedRuleGroup(
   if (matchedRuleSets.length > 0) routeRules.push({ rule_set: matchedRuleSets, outbound: outboundTag });
 }
 
+function toHostCidrs(ips?: string[]): string[] {
+  return (ips || [])
+    .map((ip) => ip.trim())
+    .filter(Boolean)
+    .map((ip) => (ip.includes(":") ? `${ip}/128` : `${ip}/32`));
+}
+
 export function buildSingBoxTunBridgeConfig(
   settings: AppSettings,
   serverAddress: string,
-  geoCache?: GeoCacheInfo
+  geoCache?: GeoCacheInfo,
+  serverIps?: string[]
 ): string {
+  const serverCidrs = toHostCidrs(serverIps);
   const dnsRemoteIp =
     settings.dnsServer === "system"
       ? "1.1.1.1"
@@ -146,6 +157,7 @@ export function buildSingBoxTunBridgeConfig(
   const routeRules: Record<string, unknown>[] = [
     ...(settings.sniffing !== false ? [{ action: "sniff" }] : []),
     { process_name: ["xray.exe", "67_VPN_Client.exe"], outbound: "direct" },
+    ...(serverCidrs.length > 0 ? [{ ip_cidr: serverCidrs, outbound: "direct" }] : []),
   ];
   const ruleSets = new Map<string, Record<string, unknown>>();
 
@@ -233,6 +245,7 @@ export function buildSingBoxTunBridgeConfig(
           strict_route: settings.strictRoute,
           stack: settings.tunStack,
           udp_timeout: "15s",
+          ...(serverCidrs.length > 0 ? { route_exclude_address: serverCidrs } : {}),
         },
       ],
       outbounds: [
@@ -277,36 +290,13 @@ export function buildSingBoxTunBridgeConfig(
   );
 }
 
-function buildSingBoxConfig(
+
+
+function buildSingBoxOutbound(
   server: ServerNode,
-  mode: "tun" | "proxy",
   settings: AppSettings,
-  geoCache?: GeoCacheInfo
-): string {
-  const listenAddr = settings.allowLan ? "0.0.0.0" : "127.0.0.1";
-  const inbounds: Record<string, unknown>[] = [
-    {
-      type: "mixed",
-      tag: "mixed-in",
-      listen: listenAddr,
-      listen_port: settings.localPort,
-    },
-  ];
-
-  if (mode === "tun") {
-    inbounds.unshift({
-      type: "tun",
-      tag: "tun-in",
-      interface_name: "67VPN",
-      address: ["172.26.0.1/30"],
-      mtu: settings.tunMtu,
-      auto_route: true,
-      strict_route: settings.strictRoute,
-      stack: settings.tunStack,
-      udp_timeout: "15s",
-    });
-  }
-
+  tag: string
+): Record<string, unknown> | null {
   let outbound: Record<string, unknown> | null = null;
 
   try {
@@ -424,6 +414,48 @@ function buildSingBoxConfig(
     // fallback to direct if demo node has empty rawUri
   }
 
+  if (outbound && tag !== "proxy") {
+    outbound.tag = tag;
+  }
+  return outbound;
+}
+
+function buildSingBoxConfig(
+  server: ServerNode,
+  mode: "tun" | "proxy",
+  settings: AppSettings,
+  geoCache?: GeoCacheInfo,
+  serverIps?: string[],
+  allServers?: ServerNode[]
+): string {
+  const serverCidrs = toHostCidrs(serverIps);
+  const listenAddr = settings.allowLan ? "0.0.0.0" : "127.0.0.1";
+  const inbounds: Record<string, unknown>[] = [
+    {
+      type: "mixed",
+      tag: "mixed-in",
+      listen: listenAddr,
+      listen_port: settings.localPort,
+    },
+  ];
+
+  if (mode === "tun") {
+    inbounds.unshift({
+      type: "tun",
+      tag: "tun-in",
+      interface_name: "67VPN",
+      address: ["172.26.0.1/30"],
+      mtu: settings.tunMtu,
+      auto_route: true,
+      strict_route: settings.strictRoute,
+      stack: settings.tunStack,
+      udp_timeout: "15s",
+      ...(serverCidrs.length > 0 ? { route_exclude_address: serverCidrs } : {}),
+    });
+  }
+
+  const outbound = buildSingBoxOutbound(server, settings, "proxy");
+
   if (!outbound) {
     throw new Error(`Протокол ${server.protocol} пока не поддерживается в sing-box`);
   }
@@ -443,6 +475,9 @@ function buildSingBoxConfig(
   const routeRules: Record<string, unknown>[] = [
     ...(settings.sniffing !== false ? [{ action: "sniff" }] : []),
     ...(mode === "tun" ? [{ process_name: ["67_VPN_Client.exe"], outbound: "direct" }] : []),
+    ...(mode === "tun" && serverCidrs.length > 0
+      ? [{ ip_cidr: serverCidrs, outbound: "direct" }]
+      : []),
   ];
   const ruleSets = new Map<string, Record<string, unknown>>();
   const activeProfile = settings.routingProfiles?.find(
@@ -476,9 +511,44 @@ function buildSingBoxConfig(
     if (byPath.length > 0) routeRules.push({ process_path: byPath, outbound: outTag });
   }
 
+  const finalOutbounds: Record<string, unknown>[] = [];
+  const serverDomains = new Set<string>();
+  if (server.address) serverDomains.add(server.address);
+
+  if (settings.seamlessSwitch && allServers && allServers.length > 1) {
+    const selectorTags: string[] = [];
+    for (const s of allServers) {
+      if (!s.rawUri || !s.rawUri.includes("://") || s.rawUri.startsWith("raw-json://") || s.transport === "XHTTP") {
+        continue;
+      }
+      const tag = `node-${s.id}`;
+      const built = buildSingBoxOutbound(s, settings, tag);
+      if (built) {
+        finalOutbounds.push(built);
+        selectorTags.push(tag);
+        if (s.address) serverDomains.add(s.address);
+      }
+    }
+    if (selectorTags.length > 0) {
+      const defaultTag = selectorTags.includes(`node-${server.id}`)
+        ? `node-${server.id}`
+        : selectorTags[0];
+      finalOutbounds.unshift({
+        type: "selector",
+        tag: "proxy",
+        outbounds: selectorTags,
+        default: defaultTag,
+      });
+    } else {
+      finalOutbounds.push(outbound);
+    }
+  } else {
+    finalOutbounds.push(outbound);
+  }
+
   const dnsRules: Record<string, unknown>[] = [];
-  if (server.address) {
-    dnsRules.push({ domain: [server.address], server: "dns-local" });
+  if (serverDomains.size > 0) {
+    dnsRules.push({ domain: Array.from(serverDomains), server: "dns-local" });
   }
 
   const finalOutbound =
@@ -502,7 +572,7 @@ function buildSingBoxConfig(
         final: "dns-remote",
       },
       inbounds,
-      outbounds: [outbound, { type: "direct", tag: "direct" }, { type: "block", tag: "block" }],
+      outbounds: [...finalOutbounds, { type: "direct", tag: "direct" }, { type: "block", tag: "block" }],
       route: {
         auto_detect_interface: true,
         default_domain_resolver: "dns-local",

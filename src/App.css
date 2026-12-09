@@ -798,3 +798,15 @@ select option {
   background: #0f172a;
   color: #f8fafc;
 }
+
+.flag-icon {
+  display: inline-block;
+  width: 18px;
+  height: 13px;
+  object-fit: cover;
+  border-radius: 2px;
+  vertical-align: -2px;
+  margin-right: 5px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+}

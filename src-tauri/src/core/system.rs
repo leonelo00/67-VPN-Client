@@ -546,3 +546,49 @@ pub fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[tauri::command]
+pub fn register_deeplink_protocol() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = exe.to_string_lossy().to_string();
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (base_key, _) = hkcu
+            .create_subkey(r"Software\Classes\vpn67")
+            .map_err(|e| format!("Ошибка создания ключа протокола: {}", e))?;
+        base_key
+            .set_value("", &"URL:67 VPN Protocol")
+            .map_err(|e| e.to_string())?;
+        base_key
+            .set_value("URL Protocol", &"")
+            .map_err(|e| e.to_string())?;
+
+        let (icon_key, _) = base_key
+            .create_subkey("DefaultIcon")
+            .map_err(|e| e.to_string())?;
+        icon_key
+            .set_value("", &format!("\"{}\",0", exe_str))
+            .map_err(|e| e.to_string())?;
+
+        let (cmd_key, _) = base_key
+            .create_subkey(r"shell\open\command")
+            .map_err(|e| e.to_string())?;
+        cmd_key
+            .set_value("", &format!("\"{}\" \"%1\"", exe_str))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn take_pending_deep_link(state: tauri::State<'_, super::SharedCore>) -> Option<String> {
+    state
+        .lock()
+        .ok()
+        .and_then(|mut mgr| mgr.pending_deep_link.take())
+}

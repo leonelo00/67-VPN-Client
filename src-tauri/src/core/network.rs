@@ -156,6 +156,70 @@ pub async fn ping_icmp(address: String, timeout_ms: Option<u64>) -> Result<u64, 
 pub struct SubscriptionResponse {
     pub body: String,
     pub userinfo: Option<String>,
+    pub profile_title: Option<String>,
+    pub update_interval: Option<u32>,
+    pub web_page_url: Option<String>,
+    pub support_url: Option<String>,
+    pub announce: Option<String>,
+    pub announce_url: Option<String>,
+    pub theme_color: Option<String>,
+}
+
+#[tauri::command]
+pub async fn resolve_host_ips(host: String) -> Result<Vec<String>, String> {
+    let trimmed = host.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(vec![trimmed]);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let addr_str = format!("{}:443", trimmed);
+        let addrs = addr_str
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolve error: {}", e))?;
+        let mut ips = Vec::new();
+        for sa in addrs {
+            let ip = sa.ip().to_string();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+                if ips.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        Ok(ips)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clash_select_proxy(group: String, proxy: String) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("http://127.0.0.1:9090/proxies/{}", group);
+    let resp = client
+        .put(&url)
+        .json(&serde_json::json!({ "name": proxy }))
+        .send()
+        .await
+        .map_err(|e| format!("Clash API error: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Clash API HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
+fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[tauri::command]
@@ -166,7 +230,7 @@ pub async fn fetch_subscription(
 ) -> Result<SubscriptionResponse, String> {
     let ua = user_agent
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "67VPN/0.9.4".to_string());
+        .unwrap_or_else(|| concat!("67VPN/", env!("CARGO_PKG_VERSION")).to_string());
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -192,16 +256,32 @@ pub async fn fetch_subscription(
         return Err(format!("Не удалось загрузить подписку (HTTP {})", resp.status().as_u16()));
     }
 
-    let userinfo = resp
-        .headers()
-        .get("subscription-userinfo")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    let headers = resp.headers().clone();
+    let userinfo = header_str(&headers, "subscription-userinfo");
+    let profile_title = header_str(&headers, "profile-title");
+    let update_interval = header_str(&headers, "profile-update-interval")
+        .and_then(|s| s.parse::<u32>().ok());
+    let web_page_url = header_str(&headers, "profile-web-page-url");
+    let support_url = header_str(&headers, "support-url");
+    let announce = header_str(&headers, "announce");
+    let announce_url = header_str(&headers, "announce-url");
+    let theme_color = header_str(&headers, "profile-color")
+        .or_else(|| header_str(&headers, "x-theme-color"));
 
     let body = resp
         .text()
         .await
         .map_err(|e| format!("Ошибка чтения подписки: {}", e))?;
 
-    Ok(SubscriptionResponse { body, userinfo })
+    Ok(SubscriptionResponse {
+        body,
+        userinfo,
+        profile_title,
+        update_interval,
+        web_page_url,
+        support_url,
+        announce,
+        announce_url,
+        theme_color,
+    })
 }

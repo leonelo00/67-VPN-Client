@@ -1,12 +1,13 @@
 mod core;
 
 use core::{
-    clear_geo_cache, clear_logs, connect_vpn, disable_kill_switch_handle, disconnect_vpn, download_and_run_update,
-    fetch_subscription, get_geo_cache_info, get_logs, get_traffic_stats, check_github_update, is_admin,
-    is_core_running, list_installed_apps, list_running_processes, load_state, pick_exe_file, ping_icmp,
-    ping_server, ping_url, read_clipboard, restart_as_admin, save_state, save_text_file, send_notification, set_autostart,
-    set_kill_on_exit, set_kill_switch, set_log_limit, set_minimize_to_tray, set_system_proxy, sync_geo_rulesets,
-    CoreManager, SharedCore,
+    clash_select_proxy, clear_geo_cache, clear_logs, connect_vpn, disable_kill_switch_handle, disconnect_vpn,
+    download_and_run_update, fetch_subscription, get_geo_cache_info, get_logs, get_traffic_stats,
+    check_github_update, is_admin, is_core_running, list_installed_apps, list_running_processes, load_state,
+    pick_exe_file, ping_icmp, ping_server, ping_url, read_clipboard, register_deeplink_protocol, resolve_host_ips,
+    restart_as_admin, save_state, save_text_file, send_notification, set_autostart, set_kill_on_exit,
+    set_kill_switch, set_log_limit, set_minimize_to_tray, set_system_proxy, sync_geo_rulesets,
+    take_pending_deep_link, CoreManager, SharedCore,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -92,7 +93,10 @@ pub fn run() {
     let core_for_exit = Arc::clone(&core_state);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(uri) = args.iter().find(|a| a.to_lowercase().starts_with("vpn67://")) {
+                let _ = app.emit("deep-link", uri.clone());
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
@@ -102,6 +106,14 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(core_state)
         .setup(|app| {
+            let _ = register_deeplink_protocol();
+            if let Some(uri) = std::env::args().find(|a| a.to_lowercase().starts_with("vpn67://")) {
+                if let Some(state) = app.try_state::<SharedCore>() {
+                    if let Ok(mut mgr) = state.lock() {
+                        mgr.pending_deep_link = Some(uri);
+                    }
+                }
+            }
             let menu = build_tray_menu(app.handle(), false, &[], "")?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
@@ -205,7 +217,11 @@ pub fn run() {
             get_geo_cache_info,
             sync_geo_rulesets,
             clear_geo_cache,
-            save_text_file
+            save_text_file,
+            resolve_host_ips,
+            clash_select_proxy,
+            register_deeplink_protocol,
+            take_pending_deep_link
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

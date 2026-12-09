@@ -12,7 +12,15 @@ import {
   Trash2,
   Check,
 } from "lucide-react";
-import { SubscriptionGroup, ServerNode, parseProxyUri } from "../utils/parser";
+import {
+  SubscriptionGroup,
+  SubscriptionFetchResult,
+  ServerNode,
+  parseProxyUri,
+  parseSubscriptionResponse,
+} from "../utils/parser";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { FlagText } from "./FlagText";
 
 interface ServersPageProps {
   groups: SubscriptionGroup[];
@@ -99,53 +107,28 @@ export function ServersPage({
     }
   };
 
-  const parseUserInfo = (userinfo?: string | null) => {
-    if (!userinfo) return {};
-    const map: Record<string, number> = {};
-    userinfo.split(";").forEach((part) => {
-      const [k, v] = part.trim().split("=");
-      if (k && v) map[k.trim()] = Number(v.trim());
-    });
-    const used = (map.upload || 0) + (map.download || 0);
-    const total = map.total || 0;
-    const fmt = (b: number) =>
-      b >= 1024 ** 3
-        ? `${(b / 1024 ** 3).toFixed(1)} GB`
-        : `${(b / 1024 ** 2).toFixed(0)} MB`;
-    return {
-      trafficUsed: used > 0 ? fmt(used) : undefined,
-      trafficTotal: total > 0 ? fmt(total) : "∞",
-    };
-  };
   const handleRefreshGroup = async (group: SubscriptionGroup) => {
     if (!group.url) return;
     try {
-      const res = await invoke<{ body: string; userinfo?: string | null }>(
-        "fetch_subscription",
-        { url: group.url, userAgent: userAgent || null, sendHwid: !!sendHwid }
-      );
-      let decoded = res.body.trim();
-      if (!decoded.includes("://")) {
-        try {
-          decoded = atob(decoded);
-        } catch {
-          // keep as-is
-        }
-      }
-      const parsed = decoded
-        .split(/\r?\n/)
-        .map((l) => parseProxyUri(l.trim()))
-        .filter((n): n is ServerNode => n !== null);
+      const res = await invoke<SubscriptionFetchResult>("fetch_subscription", {
+        url: group.url,
+        userAgent: userAgent || null,
+        sendHwid: !!sendHwid,
+      });
+      const { servers: parsed, meta } = parseSubscriptionResponse(res, group.name);
       if (parsed.length > 0) {
-        const info = parseUserInfo(res.userinfo);
         setGroups((prev) =>
           prev.map((g) =>
             g.id === group.id
-              ? { ...g, updatedAt: "только что", ...info, servers: parsed }
+              ? { ...g, ...meta, updatedAt: "только что", servers: parsed }
               : g
           )
         );
-        onNotify?.("sub", "Подписка обновлена", `${group.name}: ${parsed.length} серверов`);
+        onNotify?.(
+          "sub",
+          "Подписка обновлена",
+          `${meta.name || group.name}: ${parsed.length} серверов`
+        );
       }
     } catch {
       onNotify?.("sub", "Ошибка обновления подписки", group.name);
@@ -251,34 +234,23 @@ export function ServersPage({
 
     if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
       try {
-        const res = await invoke<{ body: string; userinfo?: string | null }>(
-          "fetch_subscription",
-          { url: trimmed, userAgent: userAgent || null, sendHwid: !!sendHwid }
-        );
-        let decoded = res.body.trim();
-        if (!decoded.includes("://")) {
-          try {
-            decoded = atob(decoded);
-          } catch {
-            // keep as-is if not base64
-          }
-        }
-        const parsed = decoded
-          .split(/\r?\n/)
-          .map((l) => parseProxyUri(l.trim()))
-          .filter((n): n is ServerNode => n !== null);
+        const res = await invoke<SubscriptionFetchResult>("fetch_subscription", {
+          url: trimmed,
+          userAgent: userAgent || null,
+          sendHwid: !!sendHwid,
+        });
+        const subName = new URL(trimmed).hostname;
+        const { servers: parsed, meta } = parseSubscriptionResponse(res, subName);
 
         if (parsed.length > 0) {
-          const subName = new URL(trimmed).hostname;
-          const info = parseUserInfo(res.userinfo);
           setGroups((prev) => [
             {
               id: crypto.randomUUID(),
-              name: subName,
+              name: meta.name || subName,
               url: trimmed,
               updatedAt: "только что",
-              intervalHours: 6,
-              ...info,
+              intervalHours: meta.intervalHours || 6,
+              ...meta,
               servers: parsed,
             },
             ...prev,
@@ -442,8 +414,23 @@ export function ServersPage({
 
           const isCollapsed = !!collapsed[group.id];
 
+          const accentStyle =
+            group.themeColor && /^#[0-9a-fA-F]{3,8}$/.test(group.themeColor)
+              ? { borderLeft: `3px solid ${group.themeColor}` }
+              : undefined;
+          const expireDate = group.expireAt
+            ? new Date(group.expireAt * 1000)
+            : null;
+          const daysLeft = expireDate
+            ? Math.ceil((expireDate.getTime() - Date.now()) / 86400000)
+            : null;
+          const trafficPct =
+            group.trafficUsedBytes && group.trafficTotalBytes
+              ? Math.min(100, Math.round((group.trafficUsedBytes / group.trafficTotalBytes) * 100))
+              : null;
+
           return (
-            <div key={group.id} className="group-card">
+            <div key={group.id} className="group-card" style={accentStyle}>
               <div
                 className="group-header"
                 onClick={() => toggleGroup(group.id)}
@@ -463,6 +450,40 @@ export function ServersPage({
                     <span>
                       {group.trafficUsed} / {group.trafficTotal || "∞"}
                     </span>
+                  )}
+                  {expireDate && (
+                    <span
+                      style={{
+                        color:
+                          daysLeft !== null && daysLeft <= 3 ? "#f87171" : undefined,
+                      }}
+                    >
+                      до {expireDate.toLocaleDateString()}
+                    </span>
+                  )}
+                  {group.webPageUrl && (
+                    <button
+                      className="row-icon-btn"
+                      title="Сайт провайдера"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openUrl(group.webPageUrl!).catch(() => {});
+                      }}
+                    >
+                      🌐
+                    </button>
+                  )}
+                  {group.supportUrl && (
+                    <button
+                      className="row-icon-btn"
+                      title="Поддержка"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openUrl(group.supportUrl!).catch(() => {});
+                      }}
+                    >
+                      💬
+                    </button>
                   )}
                   <button
                     className="row-icon-btn"
@@ -489,6 +510,57 @@ export function ServersPage({
                 </div>
               </div>
 
+              {(trafficPct !== null || group.announce) && (
+                <div
+                  style={{
+                    padding: "6px 12px",
+                    borderTop: "1px solid rgba(255,255,255,0.06)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 12,
+                  }}
+                >
+                  {trafficPct !== null && (
+                    <div
+                      style={{
+                        height: 4,
+                        borderRadius: 99,
+                        background: "rgba(255,255,255,0.08)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${trafficPct}%`,
+                          height: "100%",
+                          background:
+                            trafficPct > 90
+                              ? "#ef4444"
+                              : group.themeColor || "var(--accent, #3b82f6)",
+                        }}
+                      />
+                    </div>
+                  )}
+                  {group.announce && (
+                    <div
+                      style={{
+                        color: "var(--text-secondary, #a1a1aa)",
+                        cursor: group.announceUrl ? "pointer" : "default",
+                        textDecoration: group.announceUrl ? "underline" : "none",
+                      }}
+                      onClick={() => {
+                        if (group.announceUrl) {
+                          openUrl(group.announceUrl).catch(() => {});
+                        }
+                      }}
+                    >
+                      {group.announce}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {!isCollapsed && (
                 <div className="group-servers">
                   {filtered.map((server) => {
@@ -507,7 +579,7 @@ export function ServersPage({
                                 style={{ color: "var(--accent)" }}
                               />
                             )}
-                            <span>{server.name}</span>
+                            <span><FlagText text={server.name} /></span>
                           </div>
                           <div className="badges">
                             <span className="badge badge-vless">
