@@ -1,13 +1,16 @@
 mod core;
 
 use core::{
-    clash_select_proxy, clear_geo_cache, clear_logs, connect_vpn, disable_kill_switch_handle, disconnect_vpn,
-    download_and_run_update, fetch_subscription, get_geo_cache_info, get_logs, get_traffic_stats,
-    check_github_update, is_admin, is_core_running, list_installed_apps, list_running_processes, load_state,
-    pick_exe_file, ping_icmp, ping_server, ping_url, read_clipboard, register_deeplink_protocol, resolve_host_ips,
-    restart_as_admin, save_state, save_text_file, send_notification, set_autostart, set_kill_on_exit,
-    set_kill_switch, set_log_limit, set_minimize_to_tray, set_system_proxy, sync_geo_rulesets,
-    take_pending_deep_link, CoreManager, SharedCore,
+    clash_select_proxy, clear_geo_cache, clear_logs, clear_zapret_logs, connect_vpn,
+    disable_kill_switch_handle, disconnect_vpn, download_and_run_update, download_zapret_bundle,
+    fetch_subscription, get_geo_cache_info, get_logs, get_traffic_stats, get_zapret_logs,
+    get_zapret_status, check_github_update, is_admin, is_core_running, list_installed_apps,
+    list_running_processes, load_state, open_zapret_folder, pick_exe_file, ping_icmp,
+    ping_server, ping_url, read_clipboard, read_zapret_list, read_zapret_targets, register_deeplink_protocol,
+    resolve_host_ips, restart_as_admin, save_state, save_text_file, send_notification,
+    set_autostart, set_kill_on_exit, set_kill_switch, set_log_limit, set_minimize_to_tray,
+    set_system_proxy, start_zapret, stop_zapret, sync_geo_rulesets, take_pending_deep_link,
+    update_zapret_ipset, write_zapret_list, CoreManager, SharedCore,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -221,7 +224,18 @@ pub fn run() {
             resolve_host_ips,
             clash_select_proxy,
             register_deeplink_protocol,
-            take_pending_deep_link
+            take_pending_deep_link,
+            get_zapret_status,
+            download_zapret_bundle,
+            update_zapret_ipset,
+            start_zapret,
+            stop_zapret,
+            get_zapret_logs,
+            clear_zapret_logs,
+            read_zapret_list,
+            write_zapret_list,
+            read_zapret_targets,
+            open_zapret_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -238,6 +252,10 @@ pub fn run() {
                         if let Some(mut aux) = mgr.aux_child.take() {
                             let _ = aux.kill();
                             let _ = aux.wait();
+                        }
+                        if let Some(mut zapret) = mgr.zapret_child.take() {
+                            let _ = zapret.kill();
+                            let _ = zapret.wait();
                         }
                     }
                 }

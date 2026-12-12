@@ -17,8 +17,10 @@ import {
   Minus,
   Square,
   X,
+  Zap,
 } from "lucide-react";
 import { ServersPage } from "./components/ServersPage";
+import { ZapretPage } from "./components/ZapretPage";
 import { FlagText } from "./components/FlagText";
 import { LogsPage } from "./components/LogsPage";
 import { StatsPage, SpeedPoint } from "./components/StatsPage";
@@ -38,7 +40,7 @@ import { MarkdownText } from "./components/MarkdownText";
 import logoImg from "./assets/logo.jpg";
 import "./App.css";
 
-type TabId = "home" | "servers" | "stats" | "logs" | "settings";
+type TabId = "home" | "servers" | "zapret" | "stats" | "logs" | "settings";
 type ProxyMode = "tun" | "proxy";
 
 export function App() {
@@ -191,6 +193,8 @@ function MainApp() {
   } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [serverDropdownOpen, setServerDropdownOpen] = useState(false);
+  const [zapretRunning, setZapretRunning] = useState(false);
+  const zapretAutoStartedRef = useRef(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -214,6 +218,40 @@ function MainApp() {
     }).catch(() => {});
   };
   const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    if (!loaded || zapretAutoStartedRef.current) return;
+    zapretAutoStartedRef.current = true;
+    if (!settings.zapretAutoStart) return;
+    (async () => {
+      const elevated = await invoke<boolean>("is_admin").catch(() => false);
+      if (!elevated) return;
+      try {
+        await invoke("start_zapret", {
+          customDir: null,
+          strategy: settings.zapretStrategy || "general.bat",
+          gameFilter: settings.zapretGameFilter || "off",
+          ipsetMode: settings.zapretIpsetMode || "loaded",
+          youtubeWs: !!settings.zapretYoutubeWs,
+        });
+        setZapretRunning(true);
+      } catch {
+        // ignore autostart error
+      }
+    })();
+  }, [loaded]);
+
+  useEffect(() => {
+    if (!zapretRunning) return;
+    const id = setInterval(() => {
+      invoke<{ running: boolean }>("get_zapret_status", { customDir: null })
+        .then((s) => {
+          if (!s.running) setZapretRunning(false);
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => clearInterval(id);
+  }, [zapretRunning]);
 
   useEffect(() => {
     invoke<string>("load_state")
@@ -552,6 +590,11 @@ function MainApp() {
           : "xray"
         : core;
 
+    if (settings.zapretStopOnVpn) {
+      await invoke("stop_zapret").catch(() => {});
+      setZapretRunning(false);
+    }
+
     if (chosenCore === "sing-box" && isXhttp) {
       setConnectError(
         "sing-box не поддерживает транспорт XHTTP. Выберите режим «Прокси» (Xray-core)."
@@ -844,6 +887,28 @@ function MainApp() {
   const navItems: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: "home", label: "Главная", icon: <Shield size={17} /> },
     { id: "servers", label: "Серверы", icon: <Server size={17} /> },
+    {
+      id: "zapret",
+      label: "Zapret",
+      icon: (
+        <span style={{ position: "relative", display: "inline-flex" }}>
+          <Zap size={17} />
+          {zapretRunning && (
+            <span
+              style={{
+                position: "absolute",
+                top: -2,
+                right: -3,
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: "#34d399",
+              }}
+            />
+          )}
+        </span>
+      ),
+    },
     { id: "stats", label: "Статистика", icon: <BarChart3 size={17} /> },
     { id: "logs", label: "Логи туннеля", icon: <Terminal size={17} /> },
     { id: "settings", label: "Настройки", icon: <Settings size={17} /> },
@@ -1214,6 +1279,16 @@ function MainApp() {
           />
         )}
 
+        {activeTab === "zapret" && (
+          <ZapretPage
+            settings={settings}
+            onUpdateSettings={setSettings}
+            onRequireAdmin={() => setAdminModalOpen(true)}
+            onRunningChange={setZapretRunning}
+            onToast={showToast}
+          />
+        )}
+
         {activeTab === "logs" && (
           <LogsPage
             logs={logs}
@@ -1245,6 +1320,7 @@ function MainApp() {
         {activeTab !== "home" &&
           activeTab !== "settings" &&
           activeTab !== "servers" &&
+          activeTab !== "zapret" &&
           activeTab !== "logs" &&
           activeTab !== "stats" && (
           <div className="page-container">

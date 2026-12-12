@@ -4,6 +4,7 @@ pub mod network;
 pub mod runner;
 pub mod system;
 pub mod updater;
+pub mod zapret;
 
 pub use geo::*;
 pub use killswitch::*;
@@ -11,6 +12,7 @@ pub use network::*;
 pub use runner::*;
 pub use system::*;
 pub use updater::*;
+pub use zapret::*;
 
 use std::path::PathBuf;
 use std::process::Child;
@@ -156,6 +158,9 @@ pub struct CoreManager {
     pub job_handle: usize,
     pub wfp_engine: usize,
     pub pending_deep_link: Option<String>,
+    pub zapret_child: Option<Child>,
+    pub zapret_logs: Vec<String>,
+    pub zapret_strategy: Option<String>,
 }
 
 impl CoreManager {
@@ -176,6 +181,9 @@ impl CoreManager {
             job_handle,
             wfp_engine: 0,
             pending_deep_link: None,
+            zapret_child: None,
+            zapret_logs: Vec::new(),
+            zapret_strategy: None,
         }
     }
 

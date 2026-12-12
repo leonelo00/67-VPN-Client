@@ -78,6 +78,13 @@ export interface AppSettings {
   watchdogHealthcheckIntervalSec?: number;
   autoFailover?: boolean;
   seamlessSwitch?: boolean;
+  zapretDir?: string;
+  zapretStrategy?: string;
+  zapretGameFilter?: "off" | "all" | "tcp" | "udp";
+  zapretIpsetMode?: "loaded" | "none" | "any";
+  zapretYoutubeWs?: boolean;
+  zapretAutoStart?: boolean;
+  zapretStopOnVpn?: boolean;
   killSwitch: boolean;
   tlsFragment: boolean;
   tlsFragmentPackets: string;
@@ -154,6 +161,13 @@ export const defaultSettings: AppSettings = {
   watchdogHealthcheckIntervalSec: 20,
   autoFailover: false,
   seamlessSwitch: false,
+  zapretDir: "",
+  zapretStrategy: "general.bat",
+  zapretGameFilter: "off",
+  zapretIpsetMode: "loaded",
+  zapretYoutubeWs: false,
+  zapretAutoStart: false,
+  zapretStopOnVpn: false,
   killSwitch: false,
   tlsFragment: false,
   tlsFragmentPackets: "tlshello",
@@ -1867,7 +1881,7 @@ export function SettingsPage({
             zIndex: 65,
           }}
         >
-          <span style={{ fontSize: 13, fontWeight: 600 }}>Настройки изменены</span>
+          <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>Настройки изменены</span>
           <button className="check-btn" onClick={() => setDiffOpen(true)}>
             Подробнее
           </button>
@@ -1921,23 +1935,123 @@ export function SettingsPage({
           >
             <div style={{ fontWeight: 700, fontSize: 16 }}>Изменённые настройки</div>
             <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
-              {changedKeys.map((k) => (
-                <div
-                  key={k}
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    background: "rgba(255,255,255,0.04)",
-                    border: "1px solid var(--border-color)",
-                  }}
-                >
-                  <div style={{ fontWeight: 600, color: "var(--accent)" }}>{k}</div>
-                  <div style={{ color: "var(--text-muted)", marginTop: 2, wordBreak: "break-all" }}>
-                    {String(typeof savedSettings[k] === "object" ? "[объект]" : savedSettings[k])} →{" "}
-                    {String(typeof settings[k] === "object" ? "[объект]" : settings[k])}
+              {changedKeys.map((k) => {
+                const labels: Record<keyof AppSettings, string> = {
+                  autoStart: "Автозапуск с Windows",
+                  startMinimized: "Запуск свёрнутым в трей",
+                  autoConnect: "Автоподключение при старте",
+                  minimizeToTray: "Сворачивать в трей при закрытии",
+                  killChildrenOnExit: "Завершать ядра при принудительном закрытии",
+                  language: "Язык интерфейса",
+                  core: "Ядро",
+                  localPort: "Локальный порт",
+                  allowLan: "Разрешить локальную сеть (LAN)",
+                  dnsServer: "DNS-сервер",
+                  domesticDns: "Локальный DNS (для Direct)",
+                  customDns: "Свой DNS-сервер",
+                  fakeDns: "FakeDNS",
+                  ipv6Mode: "Режим IPv6",
+                  pingMethod: "Протокол пинга",
+                  pingUrl: "URL проверки пинга",
+                  pingTimeoutMs: "Таймаут пинга (мс)",
+                  watchdog: "Watchdog (автопереподключение)",
+                  watchdogHealthcheck: "Умная проверка туннеля (Healthcheck)",
+                  watchdogHealthcheckIntervalSec: "Интервал проверки туннеля (сек)",
+                  autoFailover: "Auto-Failover (автопереключение сервера)",
+                  seamlessSwitch: "Бесшовное переключение серверов",
+                  zapretDir: "Папка Zapret",
+                  zapretStrategy: "Стратегия Zapret",
+                  zapretGameFilter: "Игровой фильтр Zapret",
+                  zapretIpsetMode: "Фильтр IP-адресов Zapret",
+                  zapretYoutubeWs: "Усиленный обход YouTube",
+                  zapretAutoStart: "Автозапуск Zapret",
+                  zapretStopOnVpn: "Останавливать Zapret при VPN",
+                  killSwitch: "Kill Switch",
+                  tlsFragment: "TLS-фрагментация",
+                  tlsFragmentPackets: "Пакеты фрагментации",
+                  tlsFragmentLength: "Длина фрагмента",
+                  tlsFragmentInterval: "Интервал фрагментации",
+                  noiseEnabled: "Генерация шума (Noise)",
+                  noiseType: "Тип шума (Noise)",
+                  noisePacket: "Пакет шума (Noise)",
+                  noiseDelay: "Задержка шума (Noise)",
+                  mux: "Mux (мультиплексирование)",
+                  muxConcurrency: "Потоки Mux",
+                  xudpConcurrency: "Потоки XUDP",
+                  xudpProxyUDP443: "UDP 443 (QUIC) в XUDP",
+                  allowInsecure: "Разрешать небезопасный TLS",
+                  tunStack: "Стек TUN",
+                  tunMtu: "MTU TUN",
+                  strictRoute: "Строгая маршрутизация",
+                  sniffing: "Sniffing (определение доменов)",
+                  subAutoUpdate: "Автообновление подписок",
+                  subUpdateHours: "Интервал обновления подписок (ч)",
+                  subUpdateOnStart: "Обновлять подписки при старте",
+                  subPingAfterUpdate: "Пинговать серверы после обновления",
+                  subSendHwid: "Передавать HWID в подписках",
+                  subUserAgent: "User-Agent подписок",
+                  logLevel: "Уровень логов",
+                  logLimit: "Лимит строк логов",
+                  routingMode: "Режим маршрутизации",
+                  bypassDomains: "Домены в обход VPN",
+                  routingProfiles: "Профили маршрутизации",
+                  activeProfileId: "Активный профиль маршрутизации",
+                  perAppEnabled: "Туннелирование по приложениям",
+                  perAppMode: "Режим туннелирования приложений",
+                  perAppList: "Список приложений",
+                  perAppItems: "Правила приложений",
+                  notificationsEnabled: "Уведомления",
+                  notificationStyle: "Стиль уведомлений",
+                  notifyWatchdog: "Уведомления Watchdog",
+                  notifySubUpdate: "Уведомления об обновлении подписок",
+                  notifySubExpire: "Уведомления об истечении подписки",
+                  notifyKillSwitch: "Уведомления Kill Switch",
+                  notifyConnect: "Уведомления о подключении/отключении",
+                  githubRepo: "Репозиторий обновлений (GitHub)",
+                  includePrerelease: "Включать пререлизы (бета)",
+                };
+                const fmt = (v: unknown): string => {
+                  if (v === true) return "Вкл";
+                  if (v === false) return "Выкл";
+                  if (v === "off") return "Выкл";
+                  if (v === "all") return "Всё";
+                  if (v === "auto") return "Авто";
+                  if (v === "system") return "Системный";
+                  if (v === "custom") return "Встроенный / Свой";
+                  if (v === "native") return "Системный";
+                  if (v === "disable") return "Отключён";
+                  if (v === "prefer_ipv4") return "Приоритет IPv4";
+                  if (v === "enable") return "Включён";
+                  if (v === "global") return "Глобальный";
+                  if (v === "bypass_lan") return "Обход LAN";
+                  if (v === "bypass") return "Исключить";
+                  if (v === "proxy") return "Через VPN";
+                  if (v === "reject") return "Отклонять";
+                  if (v === "allow") return "Разрешать";
+                  if (v === "skip") return "Пропускать";
+                  if (v === "" || v === undefined || v === null) return "Пусто";
+                  if (typeof v === "object") return "[изменено]";
+                  return String(v);
+                };
+                return (
+                  <div
+                    key={k}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "rgba(255,255,255,0.04)",
+                      border: "1px solid var(--border-color)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, color: "var(--accent)" }}>
+                      {labels[k] || k}
+                    </div>
+                    <div style={{ color: "var(--text-muted)", marginTop: 2, wordBreak: "break-all" }}>
+                      {fmt(savedSettings[k])} → {fmt(settings[k])}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button className="check-btn" onClick={() => setDiffOpen(false)}>
