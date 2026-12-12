@@ -149,8 +149,7 @@ pub fn read_clipboard() -> Result<String, String> {
 }
 
 fn state_file_path() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("67VPN");
+    let dir = super::app_root_dir().join("data");
     let _ = std::fs::create_dir_all(&dir);
     dir.join("state.json")
 }
@@ -459,6 +458,7 @@ pub async fn send_notification(
     if let Ok(win) = WebviewWindowBuilder::new(&app, "notify", url)
         .title("67 VPN Notification")
         .inner_size(340.0, 88.0)
+        .visible(false)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)

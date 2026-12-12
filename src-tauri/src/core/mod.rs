@@ -14,12 +14,81 @@ pub use system::*;
 pub use updater::*;
 pub use zapret::*;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 
+pub fn app_root_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn copy_dir_no_overwrite(src: &Path, dst: &Path) {
+    if !src.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dst);
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let target = dst.join(entry.file_name());
+            if p.is_dir() {
+                copy_dir_no_overwrite(&p, &target);
+            } else if !target.exists() {
+                let _ = std::fs::copy(&p, &target);
+            }
+        }
+    }
+}
+
+pub fn migrate_legacy_roaming() {
+    let Some(base) = dirs::data_dir() else {
+        return;
+    };
+    let legacy = base.join("67VPN");
+    if !legacy.exists() {
+        return;
+    }
+    let root = app_root_dir();
+
+    let legacy_state = legacy.join("state.json");
+    let data_dir = root.join("data");
+    let new_state = data_dir.join("state.json");
+    if legacy_state.exists() && !new_state.exists() {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::copy(&legacy_state, &new_state);
+    }
+
+    copy_dir_no_overwrite(&legacy.join("geo"), &root.join("geo"));
+    copy_dir_no_overwrite(&legacy.join("zapret"), &root.join("zapret"));
+}
+
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
+
+pub fn graceful_stop_child(mut child: Child) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
+        }
+        let pid = child.id();
+        unsafe {
+            let _ = GenerateConsoleCtrlEvent(1, pid); // CTRL_BREAK_EVENT
+        }
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 #[cfg(target_os = "windows")]
 fn create_kill_on_close_job() -> usize {

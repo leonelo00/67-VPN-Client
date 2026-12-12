@@ -9,8 +9,7 @@ pub struct GeoCacheInfo {
 }
 
 fn geo_cache_dir() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("67VPN").join("geo");
+    let dir = super::app_root_dir().join("geo");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

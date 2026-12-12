@@ -92,6 +92,7 @@ fn update_tray_menu(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    core::migrate_legacy_roaming();
     let core_state: SharedCore = Arc::new(Mutex::new(CoreManager::new()));
     let core_for_exit = Arc::clone(&core_state);
 
@@ -245,13 +246,11 @@ pub fn run() {
                 if let Ok(mut mgr) = core_for_exit.lock() {
                     disable_kill_switch_handle(&mut mgr);
                     if mgr.kill_on_exit {
-                        if let Some(mut child) = mgr.child.take() {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                        if let Some(child) = mgr.child.take() {
+                            core::graceful_stop_child(child);
                         }
-                        if let Some(mut aux) = mgr.aux_child.take() {
-                            let _ = aux.kill();
-                            let _ = aux.wait();
+                        if let Some(aux) = mgr.aux_child.take() {
+                            core::graceful_stop_child(aux);
                         }
                         if let Some(mut zapret) = mgr.zapret_child.take() {
                             let _ = zapret.kill();

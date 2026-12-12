@@ -18,30 +18,31 @@ pub fn connect_vpn(
 ) -> Result<String, String> {
     let mut manager = state.lock().map_err(|e| e.to_string())?;
 
-    if let Some(mut old_child) = manager.child.take() {
-        let _ = old_child.kill();
-        let _ = old_child.wait();
+    if let Some(old_child) = manager.child.take() {
+        super::graceful_stop_child(old_child);
     }
-    if let Some(mut old_aux) = manager.aux_child.take() {
-        let _ = old_aux.kill();
-        let _ = old_aux.wait();
+    if let Some(old_aux) = manager.aux_child.take() {
+        super::graceful_stop_child(old_aux);
     }
 
     #[cfg(target_os = "windows")]
     kill_processes_by_name(&["sing-box.exe", "xray.exe"]);
 
     let bin_path = resolve_binary_path(&core)?;
-    let config_path = std::env::temp_dir().join("67vpn_config.json");
+    let data_dir = super::app_root_dir().join("data");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let config_path = data_dir.join("67vpn_config.json");
     std::fs::write(&config_path, config_json)
         .map_err(|e| format!("Не удалось записать конфиг: {}", e))?;
 
     let mut cmd = Command::new(&bin_path);
     cmd.args(["run", "-c", config_path.to_str().unwrap_or("")])
+        .current_dir(&data_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
     let mut child = cmd
         .spawn()
@@ -102,15 +103,16 @@ pub fn connect_vpn(
 
     if let (Some(a_core), Some(a_cfg)) = (aux_core, aux_config_json) {
         let a_bin = resolve_binary_path(&a_core)?;
-        let a_cfg_path = std::env::temp_dir().join("67vpn_aux_config.json");
+        let a_cfg_path = data_dir.join("67vpn_aux_config.json");
         std::fs::write(&a_cfg_path, a_cfg).map_err(|e| e.to_string())?;
         let mut a_cmd = Command::new(&a_bin);
         a_cmd
             .args(["run", "-c", a_cfg_path.to_str().unwrap_or("")])
+            .current_dir(&data_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(target_os = "windows")]
-        a_cmd.creation_flags(0x08000000);
+        a_cmd.creation_flags(0x08000000 | 0x00000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         let mut a_child = a_cmd
             .spawn()
             .map_err(|e| format!("Ошибка запуска {}: {}", a_core, e))?;
@@ -215,14 +217,12 @@ pub fn connect_vpn(
 pub fn disconnect_vpn(state: tauri::State<'_, SharedCore>) -> Result<(), String> {
     let mut manager = state.lock().map_err(|e| e.to_string())?;
     let had_child = manager.child.is_some() || manager.aux_child.is_some();
-    if let Some(mut child) = manager.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(child) = manager.child.take() {
+        super::graceful_stop_child(child);
         manager.push_log("[67VPN] Туннель остановлен".to_string());
     }
-    if let Some(mut aux) = manager.aux_child.take() {
-        let _ = aux.kill();
-        let _ = aux.wait();
+    if let Some(aux) = manager.aux_child.take() {
+        super::graceful_stop_child(aux);
     }
     if !had_child {
         #[cfg(target_os = "windows")]

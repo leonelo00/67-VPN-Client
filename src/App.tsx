@@ -75,6 +75,7 @@ function NotifyPopup() {
     hideLater();
     const unlisten = listen<{ title: string; body: string }>("notify-data", (e) => {
       setData(e.payload);
+      getCurrentWindow().show().catch(() => {});
       hideLater();
     });
     return () => {
@@ -270,6 +271,8 @@ function MainApp() {
             invoke("set_minimize_to_tray", { enable: merged.minimizeToTray !== false }).catch(() => {});
             if (merged.startMinimized) {
               getCurrentWindow().hide().catch(() => {});
+            } else {
+              getCurrentWindow().show().catch(() => {});
             }
             invoke<{
               has_update: boolean;
@@ -293,6 +296,7 @@ function MainApp() {
               })
               .catch(() => {});
           } else {
+            getCurrentWindow().show().catch(() => {});
             invoke<{
               has_update: boolean;
               latest_version: string;
@@ -318,13 +322,12 @@ function MainApp() {
           if (typeof parsed.totalBytes === "number") setTotalBytes(parsed.totalBytes);
         }
       })
-      .catch(() => {})
-      .finally(() => {
-        invoke<boolean>("is_core_running")
-          .then((running) => {
-            if (running) setConnected(true);
-          })
-          .catch(() => {});
+      .catch(() => {
+        getCurrentWindow().show().catch(() => {});
+      })
+      .finally(async () => {
+        const running = await invoke<boolean>("is_core_running").catch(() => false);
+        if (running) setConnected(true);
         setLoaded(true);
       });
   }, []);
@@ -368,7 +371,7 @@ function MainApp() {
   useEffect(() => {
     if (!loaded || startupDoneRef.current) return;
     startupDoneRef.current = true;
-    if (settings.autoConnect && selectedServer.rawUri) {
+    if (settings.autoConnect && selectedServer.rawUri && !connected) {
       connectServer();
     }
     invoke<{
@@ -603,13 +606,19 @@ function MainApp() {
     }
 
     try {
+      if (mode === "tun" && connected) {
+        await invoke("disconnect_vpn").catch(() => {});
+      }
       const geoCache = await invoke<GeoCacheInfo>("get_geo_cache_info").catch(() => undefined);
-      const serverIps =
+      const rawServerIps =
         mode === "tun"
           ? await invoke<string[]>("resolve_host_ips", {
               host: targetServer.address,
             }).catch(() => [])
           : [];
+      const serverIps = rawServerIps.filter(
+        (ip) => !ip.startsWith("198.18.") && !ip.startsWith("198.19.")
+      );
       const allServers = groups.flatMap((g) => g.servers);
       const configJson = buildCoreConfig(
         chosenCore,
@@ -1192,6 +1201,8 @@ function MainApp() {
             invoke("set_minimize_to_tray", { enable: merged.minimizeToTray !== false }).catch(() => {});
             if (merged.startMinimized) {
               getCurrentWindow().hide().catch(() => {});
+            } else {
+              getCurrentWindow().show().catch(() => {});
             }
             invoke<{
               has_update: boolean;
@@ -1215,6 +1226,7 @@ function MainApp() {
               })
               .catch(() => {});
           } else {
+            getCurrentWindow().show().catch(() => {});
             invoke<{
               has_update: boolean;
               latest_version: string;

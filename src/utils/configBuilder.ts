@@ -619,6 +619,18 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
       const sid = url.searchParams.get("sid") || "";
       const flow = url.searchParams.get("flow") || "";
       const network = url.searchParams.get("type") || "tcp";
+      const encryption = url.searchParams.get("encryption") || "none";
+      const mode = url.searchParams.get("mode") || "";
+      const spx = url.searchParams.get("spx") || "";
+      let extra: Record<string, unknown> | undefined;
+      const extraRaw = url.searchParams.get("extra");
+      if (extraRaw) {
+        try {
+          extra = JSON.parse(extraRaw);
+        } catch {
+          // ignore malformed extra json
+        }
+      }
 
       outbound = {
         protocol: "vless",
@@ -631,7 +643,7 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
               users: [
                 {
                   id: decodeURIComponent(url.username),
-                  encryption: "none",
+                  encryption,
                   ...(flow ? { flow } : {}),
                 },
               ],
@@ -648,6 +660,8 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
                   ...(url.searchParams.get("host")
                     ? { host: url.searchParams.get("host") }
                     : {}),
+                  ...(mode ? { mode } : {}),
+                  ...(extra ? { extra } : {}),
                 },
               }
             : {}),
@@ -658,6 +672,7 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
                   fingerprint: fp,
                   publicKey: pbk,
                   shortId: sid,
+                  ...(spx ? { spiderX: spx } : {}),
                 },
               }
             : security === "tls"

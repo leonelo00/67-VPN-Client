@@ -25,10 +25,7 @@ pub struct ZapretStatus {
 }
 
 fn default_zapret_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("67VPN")
-        .join("zapret")
+    super::app_root_dir().join("zapret")
 }
 
 fn resolve_zapret_dir(custom_dir: Option<String>) -> PathBuf {
