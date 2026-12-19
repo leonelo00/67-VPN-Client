@@ -232,25 +232,46 @@ pub async fn fetch_subscription(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| concat!("67VPN/", env!("CARGO_PKG_VERSION")).to_string());
 
+    let send_with_client = |client: &reqwest::Client| {
+        let mut req = client.get(&url);
+        if send_hwid.unwrap_or(false) {
+            let hwid = format!(
+                "67vpn-{}",
+                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "win".to_string())
+            );
+            req = req.header("x-hwid", hwid);
+        }
+        req.send()
+    };
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(ua)
+        .user_agent(&ua)
         .build()
         .map_err(|e| format!("Ошибка загрузки подписки: {}", e))?;
 
-    let mut req = client.get(&url);
-    if send_hwid.unwrap_or(false) {
-        let hwid = format!(
-            "67vpn-{}",
-            std::env::var("COMPUTERNAME").unwrap_or_else(|_| "win".to_string())
-        );
-        req = req.header("x-hwid", hwid);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка загрузки подписки: {}", e))?;
+    let resp = match send_with_client(&client).await {
+        Ok(r) => r,
+        Err(direct_err) => {
+            // Fallback through local SOCKS5/HTTP proxy if active (e.g. TUN + FakeIP mode)
+            if let Ok(proxy) = reqwest::Proxy::all("socks5h://127.0.0.1:10808") {
+                if let Ok(proxy_client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .user_agent(&ua)
+                    .proxy(proxy)
+                    .build()
+                {
+                    send_with_client(&proxy_client)
+                        .await
+                        .map_err(|_| format!("Ошибка загрузки подписки: {}", direct_err))?
+                } else {
+                    return Err(format!("Ошибка загрузки подписки: {}", direct_err));
+                }
+            } else {
+                return Err(format!("Ошибка загрузки подписки: {}", direct_err));
+            }
+        }
+    };
 
     if !resp.status().is_success() {
         return Err(format!("Не удалось загрузить подписку (HTTP {})", resp.status().as_u16()));

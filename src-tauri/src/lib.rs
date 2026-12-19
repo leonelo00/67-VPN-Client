@@ -242,10 +242,10 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
-                let _ = set_system_proxy(false, 10808);
                 if let Ok(mut mgr) = core_for_exit.lock() {
                     disable_kill_switch_handle(&mut mgr);
                     if mgr.kill_on_exit {
+                        let _ = set_system_proxy(false, 10808);
                         if let Some(child) = mgr.child.take() {
                             core::graceful_stop_child(child);
                         }

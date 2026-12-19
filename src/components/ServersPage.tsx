@@ -117,10 +117,19 @@ export function ServersPage({
       });
       const { servers: parsed, meta } = parseSubscriptionResponse(res, group.name);
       if (parsed.length > 0) {
+        const favIds = new Set(group.servers.filter((s) => s.favorite).map((s) => s.id));
+        const favUris = new Set(
+          group.servers.filter((s) => s.favorite && s.rawUri).map((s) => s.rawUri)
+        );
+        const mergedServers = parsed.map((s) =>
+          favIds.has(s.id) || (s.rawUri && favUris.has(s.rawUri))
+            ? { ...s, favorite: true }
+            : s
+        );
         setGroups((prev) =>
           prev.map((g) =>
             g.id === group.id
-              ? { ...g, ...meta, updatedAt: "только что", servers: parsed }
+              ? { ...g, ...meta, updatedAt: "только что", servers: mergedServers }
               : g
           )
         );
@@ -130,31 +139,42 @@ export function ServersPage({
           `${meta.name || group.name}: ${parsed.length} серверов`
         );
       }
-    } catch {
-      onNotify?.("sub", "Ошибка обновления подписки", group.name);
+    } catch (err) {
+      onNotify?.("sub", "Ошибка обновления подписки", `${group.name}: ${String(err)}`);
     }
   };
 
   const handlePingAll = async () => {
+    const CONCURRENCY = 8;
+    const pingOne = async (s: ServerNode): Promise<ServerNode> => {
+      try {
+        const ms =
+          pingMethod === "icmp"
+            ? await invoke<number>("ping_icmp", {
+                address: s.address,
+                timeoutMs: pingTimeoutMs || 2000,
+              })
+            : await invoke<number>("ping_server", {
+                address: s.address,
+                port: s.port,
+                timeoutMs: pingTimeoutMs || 2000,
+              });
+        return { ...s, ping: ms };
+      } catch {
+        return { ...s, ping: undefined };
+      }
+    };
+
     const updatedGroups = await Promise.all(
       groups.map(async (g) => {
-        const servers = await Promise.all(
-          g.servers.map(async (s) => {
-            try {
-              const ms =
-                pingMethod === "icmp"
-                  ? await invoke<number>("ping_icmp", {
-                      address: s.address,
-                      timeoutMs: pingTimeoutMs || 2000,
-                    })
-                  : await invoke<number>("ping_server", {
-                      address: s.address,
-                      port: s.port,
-                      timeoutMs: pingTimeoutMs || 2000,
-                    });
-              return { ...s, ping: ms };
-            } catch {
-              return { ...s, ping: undefined };
+        const servers: ServerNode[] = new Array(g.servers.length);
+        let idx = 0;
+        const workerCount = Math.min(CONCURRENCY, g.servers.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (idx < g.servers.length) {
+              const cur = idx++;
+              servers[cur] = await pingOne(g.servers[cur]);
             }
           })
         );

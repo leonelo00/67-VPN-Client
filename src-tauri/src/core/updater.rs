@@ -198,13 +198,15 @@ pub async fn download_and_run_update(
     let _ = set_system_proxy(false, 10808);
     if let Ok(mut mgr) = state.lock() {
         disable_kill_switch_handle(&mut mgr);
-        if let Some(mut child) = mgr.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = mgr.child.take() {
+            crate::core::graceful_stop_child(child);
         }
-        if let Some(mut aux) = mgr.aux_child.take() {
-            let _ = aux.kill();
-            let _ = aux.wait();
+        if let Some(aux) = mgr.aux_child.take() {
+            crate::core::graceful_stop_child(aux);
+        }
+        if let Some(mut zapret) = mgr.zapret_child.take() {
+            let _ = zapret.kill();
+            let _ = zapret.wait();
         }
         mgr.active_core = None;
     }

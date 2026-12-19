@@ -282,7 +282,7 @@ pub fn set_log_limit(state: tauri::State<'_, SharedCore>, limit: usize) -> Resul
 }
 
 #[tauri::command]
-pub fn is_core_running(state: tauri::State<'_, SharedCore>) -> bool {
+pub fn is_core_running(state: tauri::State<'_, SharedCore>, local_port: Option<u16>) -> bool {
     if let Ok(mut mgr) = state.lock() {
         if mgr.child.is_some() {
             let main_ok = match mgr.child {
@@ -298,7 +298,8 @@ pub fn is_core_running(state: tauri::State<'_, SharedCore>) -> bool {
     }
     // Check if a detached core from a previous session is still listening
     let probe_timeout = Duration::from_millis(120);
-    for port in [10808u16, 9090u16] {
+    let socks_port = local_port.unwrap_or(10808);
+    for port in [socks_port, 9090u16] {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         if TcpStream::connect_timeout(&addr, probe_timeout).is_ok() {
             return true;

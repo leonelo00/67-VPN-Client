@@ -420,8 +420,7 @@ export function SettingsPage({
               label="Автозапуск с Windows"
               desc="Запускать 67 VPN при входе в систему"
               checked={settings.autoStart}
-              onToggle={async (v) => {
-                if (!(await requireAdmin())) return;
+              onToggle={(v) => {
                 update("autoStart", v);
               }}
             />
@@ -967,62 +966,6 @@ export function SettingsPage({
                   />
                 </div>
 
-                <Toggle
-                  label="Global proxy"
-                  desc="Направлять весь трафик через VPN по умолчанию"
-                  checked={editing.globalProxy}
-                  onToggle={(v) => updateProfile({ globalProxy: v })}
-                />
-
-                <div className="settings-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
-                  <div style={{ fontWeight: 600, fontSize: 13.5, color: "#60a5fa" }}>Remote DNS (proxy)</div>
-                  <div className="core-selector">
-                    {(["doh", "dot", "tcp"] as const).map((p) => (
-                      <button
-                        key={p}
-                        className={`core-btn ${editing.remoteDnsProtocol === p ? "active" : ""}`}
-                        onClick={() => updateProfile({ remoteDnsProtocol: p })}
-                      >
-                        {p.toUpperCase()}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    type="text"
-                    className="search-input"
-                    style={{ paddingLeft: 10 }}
-                    value={editing.remoteDnsUrl || ""}
-                    onChange={(e) => updateProfile({ remoteDnsUrl: e.target.value })}
-                  />
-
-                  <div style={{ fontWeight: 600, fontSize: 13.5, color: "#22c55e", marginTop: 4 }}>Domestic DNS (direct)</div>
-                  <div className="core-selector">
-                    {(["doh", "dot", "tcp"] as const).map((p) => (
-                      <button
-                        key={p}
-                        className={`core-btn ${editing.domesticDnsProtocol === p ? "active" : ""}`}
-                        onClick={() => updateProfile({ domesticDnsProtocol: p })}
-                      >
-                        {p.toUpperCase()}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    type="text"
-                    className="search-input"
-                    style={{ paddingLeft: 10 }}
-                    value={editing.domesticDnsUrl || ""}
-                    onChange={(e) => updateProfile({ domesticDnsUrl: e.target.value })}
-                  />
-                </div>
-
-                <Toggle
-                  label="FakeDNS"
-                  desc="Синтетические IP для ускорения резолва доменов"
-                  checked={!!editing.fakeDns}
-                  onToggle={(v) => updateProfile({ fakeDns: v })}
-                />
-
                 <div className="settings-card">
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 13.5 }}>Порядок правил</div>
@@ -1056,46 +999,6 @@ export function SettingsPage({
                 />
                 {renderRuleSection("Proxy (через VPN)", "#60a5fa", "proxyRules", "proxyDomain", "proxyIp")}
                 {renderRuleSection("Block (блокировать)", "#f87171", "blockRules", "blockDomain", "blockIp")}
-
-                <div className="settings-card">
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>Domain strategy</div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      Стратегия разрешения доменных имён в IP
-                    </div>
-                  </div>
-                  <div className="core-selector">
-                    {(["AsIs", "IPIfNonMatch", "IPOnDemand"] as const).map((st) => (
-                      <button
-                        key={st}
-                        className={`core-btn ${(editing.domainStrategy || "IPIfNonMatch") === st ? "active" : ""}`}
-                        onClick={() => updateProfile({ domainStrategy: st })}
-                      >
-                        {st}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="settings-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>Geo data (GeoIP / GeoSite URL)</div>
-                  <input
-                    type="text"
-                    className="search-input"
-                    style={{ paddingLeft: 10 }}
-                    placeholder="GeoIP URL"
-                    value={editing.geoIpUrl || ""}
-                    onChange={(e) => updateProfile({ geoIpUrl: e.target.value })}
-                  />
-                  <input
-                    type="text"
-                    className="search-input"
-                    style={{ paddingLeft: 10 }}
-                    placeholder="GeoSite URL"
-                    value={editing.geoSiteUrl || ""}
-                    onChange={(e) => updateProfile({ geoSiteUrl: e.target.value })}
-                  />
-                </div>
               </>
             );
           }
@@ -1240,14 +1143,10 @@ export function SettingsPage({
                           title="Удалить"
                           onClick={() => {
                             const nextProfiles = profiles.filter((p) => p.id !== prof.id);
-                            onChange({
-                              ...settings,
-                              routingProfiles: nextProfiles,
-                              activeProfileId:
-                                settings.activeProfileId === prof.id
-                                  ? nextProfiles[0]?.id || ""
-                                  : settings.activeProfileId,
-                            });
+                            update("routingProfiles", nextProfiles);
+                            if (settings.activeProfileId === prof.id) {
+                              update("activeProfileId", nextProfiles[0]?.id || "");
+                            }
                           }}
                         >
                           <Trash2 size={15} />
@@ -1654,14 +1553,14 @@ export function SettingsPage({
               <div>
                 <div style={{ fontWeight: 600, fontSize: 13.5 }}>Свой User-Agent</div>
                 <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  Пусто — стандартный 67VPN/0.6.0
+                  Пусто — стандартный 67VPN/0.9.8
                 </div>
               </div>
               <input
                 type="text"
                 className="search-input"
                 style={{ width: 220, paddingLeft: 10 }}
-                placeholder="67VPN/0.6.0"
+                placeholder="67VPN/0.9.8"
                 value={settings.subUserAgent || ""}
                 onChange={(e) => update("subUserAgent", e.target.value)}
               />

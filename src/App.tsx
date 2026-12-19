@@ -269,6 +269,7 @@ function MainApp() {
             setSettings(structuredClone(merged));
             invoke("set_log_limit", { limit: merged.logLimit || 2000 }).catch(() => {});
             invoke("set_minimize_to_tray", { enable: merged.minimizeToTray !== false }).catch(() => {});
+            invoke("set_kill_on_exit", { enable: merged.killChildrenOnExit !== false }).catch(() => {});
             if (merged.startMinimized) {
               getCurrentWindow().hide().catch(() => {});
             } else {
@@ -326,7 +327,9 @@ function MainApp() {
         getCurrentWindow().show().catch(() => {});
       })
       .finally(async () => {
-        const running = await invoke<boolean>("is_core_running").catch(() => false);
+        const running = await invoke<boolean>("is_core_running", {
+          localPort: settings.localPort,
+        }).catch(() => false);
         if (running) setConnected(true);
         setLoaded(true);
       });
@@ -367,6 +370,15 @@ function MainApp() {
     }
   };
 
+  const pendingReconnectRef = useRef(false);
+  useEffect(() => {
+    if (!pendingReconnectRef.current) return;
+    pendingReconnectRef.current = false;
+    if (connected) {
+      disconnectServer().then(() => connectServer());
+    }
+  }, [mode, settings]);
+
   const startupDoneRef = useRef(false);
   useEffect(() => {
     if (!loaded || startupDoneRef.current) return;
@@ -374,26 +386,6 @@ function MainApp() {
     if (settings.autoConnect && selectedServer.rawUri && !connected) {
       connectServer();
     }
-    invoke<{
-      has_update: boolean;
-      latest_version: string;
-      url: string;
-      changelog: string;
-    }>("check_github_update", {
-      repo: settings.githubRepo || "leonelo00/67-VPN-Client",
-      currentVersion: APP_VERSION,
-      includePrerelease: !!settings.includePrerelease,
-    })
-      .then((res) => {
-        if (res.has_update) {
-          setUpdateModal({
-            version: res.latest_version,
-            url: res.url,
-            changelog: res.changelog,
-          });
-        }
-      })
-      .catch(() => {});
     if (settings.subUpdateOnStart) {
       const withUrl = groups.filter((g) => g.url);
       if (withUrl.length > 0) {
@@ -445,9 +437,19 @@ function MainApp() {
           const { servers: parsed, meta } = parseSubscriptionResponse(res, g.name);
           if (parsed.length > 0) {
             setGroups((prev) =>
-              prev.map((x) =>
-                x.id === g.id ? { ...x, ...meta, updatedAt: "только что", servers: parsed } : x
-              )
+              prev.map((x) => {
+                if (x.id !== g.id) return x;
+                const favIds = new Set(x.servers.filter((s) => s.favorite).map((s) => s.id));
+                const favUris = new Set(
+                  x.servers.filter((s) => s.favorite && s.rawUri).map((s) => s.rawUri)
+                );
+                const mergedServers = parsed.map((s) =>
+                  favIds.has(s.id) || (s.rawUri && favUris.has(s.rawUri))
+                    ? { ...s, favorite: true }
+                    : s
+                );
+                return { ...x, ...meta, updatedAt: "только что", servers: mergedServers };
+              })
             );
           }
         } catch {}
@@ -579,8 +581,10 @@ function MainApp() {
 
   const activeCoreRef = useRef<"sing-box" | "xray">("sing-box");
   const healthFailCountRef = useRef(0);
+  const isDisconnectingRef = useRef(false);
 
   const connectServer = async (overrideServer?: ServerNode) => {
+    isDisconnectingRef.current = false;
     const targetServer = overrideServer || selectedServer;
     setConnectError(null);
     const isXhttp = targetServer.transport === "XHTTP";
@@ -671,6 +675,7 @@ function MainApp() {
   };
 
   const disconnectServer = async () => {
+    isDisconnectingRef.current = true;
     setConnectError(null);
     await invoke("set_system_proxy", {
       enable: false,
@@ -749,7 +754,7 @@ function MainApp() {
     if (!connected || !settings.watchdog) return;
 
     const triggerRecovery = async (reasonTitle: string, reasonBody: string) => {
-      if (isRecoveringRef.current) return;
+      if (isDisconnectingRef.current || isRecoveringRef.current) return;
       isRecoveringRef.current = true;
       try {
         healthFailCountRef.current = 0;
@@ -796,7 +801,10 @@ function MainApp() {
     };
 
     const crashId = setInterval(async () => {
-      const running = await invoke<boolean>("is_core_running").catch(() => true);
+      if (isDisconnectingRef.current) return;
+      const running = await invoke<boolean>("is_core_running", {
+        localPort: settings.localPort,
+      }).catch(() => true);
       if (!running) {
         await triggerRecovery("Watchdog: сбой ядра", "Выполняется автопереподключение...");
       }
@@ -806,32 +814,45 @@ function MainApp() {
       1,
       Math.min(3600, Number(settings.watchdogHealthcheckIntervalSec) || 20)
     );
-    const healthId =
-      settings.watchdogHealthcheck !== false
-        ? setInterval(async () => {
-            try {
-              await invoke<number>("ping_url", {
-                url: settings.pingUrl || "https://www.gstatic.com/generate_204",
-                proxyPort: settings.localPort,
-                timeoutMs: 5000,
-                headOnly: true,
-              });
-              healthFailCountRef.current = 0;
-            } catch {
-              healthFailCountRef.current += 1;
-              if (healthFailCountRef.current >= 3) {
-                await triggerRecovery(
-                  "Watchdog: туннель не отвечает",
-                  "Переподключение или переключение узла..."
-                );
-              }
-            }
-          }, intervalSec * 1000)
-        : null;
+    let healthTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const scheduleHealth = (delayMs: number) => {
+      if (cancelled) return;
+      healthTimer = setTimeout(runHealthcheck, delayMs);
+    };
+    const runHealthcheck = async () => {
+      if (cancelled || isDisconnectingRef.current) return;
+      try {
+        await invoke<number>("ping_url", {
+          url: settings.pingUrl || "https://www.gstatic.com/generate_204",
+          proxyPort: settings.localPort,
+          timeoutMs: 5000,
+          headOnly: true,
+        });
+        healthFailCountRef.current = 0;
+        scheduleHealth(intervalSec * 1000);
+      } catch {
+        healthFailCountRef.current += 1;
+        if (healthFailCountRef.current >= 3) {
+          healthFailCountRef.current = 0;
+          await triggerRecovery(
+            "Watchdog: туннель не отвечает",
+            "Переподключение или переключение узла..."
+          );
+          scheduleHealth(intervalSec * 1000);
+        } else {
+          scheduleHealth(3000);
+        }
+      }
+    };
+    if (settings.watchdogHealthcheck !== false) {
+      scheduleHealth(intervalSec * 1000);
+    }
 
     return () => {
+      cancelled = true;
       clearInterval(crashId);
-      if (healthId) clearInterval(healthId);
+      if (healthTimer) clearTimeout(healthTimer);
     };
   }, [
     connected,
@@ -999,14 +1020,22 @@ function MainApp() {
             <div className="mode-toggle">
               <button
                 className={`mode-btn ${mode === "tun" ? "active" : ""}`}
-                onClick={() => setMode("tun")}
+                onClick={() => {
+                  if (mode === "tun") return;
+                  if (connected) pendingReconnectRef.current = true;
+                  setMode("tun");
+                }}
               >
                 <Shield size={14} />
                 TUN
               </button>
               <button
                 className={`mode-btn ${mode === "proxy" ? "active" : ""}`}
-                onClick={() => setMode("proxy")}
+                onClick={() => {
+                  if (mode === "proxy") return;
+                  if (connected) pendingReconnectRef.current = true;
+                  setMode("proxy");
+                }}
               >
                 <Globe size={14} />
                 Прокси
@@ -1121,12 +1150,15 @@ function MainApp() {
                       key={srv.id}
                       className={`server-row ${srv.id === selectedServer.id ? "selected" : ""}`}
                       onClick={() => {
-                        setSelectedServer(srv);
                         setServerDropdownOpen(false);
+                        setSelectedServer(srv);
+                        if (connected) {
+                          connectServer(srv);
+                        }
                       }}
                     >
                       <div className="server-row-left">
-                        <div className="server-row-name">{srv.name}</div>
+                        <div className="server-row-name"><FlagText text={srv.name} /></div>
                         <div className="badges">
                           <span className="badge badge-vless">{srv.protocol}</span>
                           {srv.transport && (
@@ -1182,6 +1214,21 @@ function MainApp() {
               if (next.minimizeToTray !== settings.minimizeToTray) {
                 invoke("set_minimize_to_tray", { enable: next.minimizeToTray }).catch(() => {});
               }
+              if (next.killChildrenOnExit !== settings.killChildrenOnExit) {
+                invoke("set_kill_on_exit", { enable: next.killChildrenOnExit !== false }).catch(() => {});
+              }
+              const netKeys: (keyof AppSettings)[] = [
+                "core", "localPort", "dnsServer", "customDns", "domesticDns",
+                "fakeDns", "ipv6Mode", "sniffing", "routingMode", "activeProfileId",
+                "routingProfiles", "perAppEnabled", "perAppMode", "perAppItems",
+                "allowInsecure", "mux", "tunMtu", "tunStack", "allowLan",
+              ];
+              const needsReconnect =
+                connected &&
+                netKeys.some((k) => JSON.stringify(next[k]) !== JSON.stringify(settings[k]));
+              if (needsReconnect) {
+                pendingReconnectRef.current = true;
+              }
               setSettings(next);
             }}
             onResetStats={() => setTotalBytes(0)}
@@ -1195,60 +1242,13 @@ function MainApp() {
                 if (parsed.selectedServer) setSelectedServer(parsed.selectedServer);
                 if (parsed.mode) setMode(parsed.mode);
                 if (parsed.settings) {
-            const merged = { ...defaultSettings, ...parsed.settings };
-            setSettings(structuredClone(merged));
-            invoke("set_log_limit", { limit: merged.logLimit || 2000 }).catch(() => {});
-            invoke("set_minimize_to_tray", { enable: merged.minimizeToTray !== false }).catch(() => {});
-            if (merged.startMinimized) {
-              getCurrentWindow().hide().catch(() => {});
-            } else {
-              getCurrentWindow().show().catch(() => {});
-            }
-            invoke<{
-              has_update: boolean;
-              latest_version: string;
-              url: string;
-              changelog: string;
-              is_prerelease: boolean;
-            }>("check_github_update", {
-              repo: "leonelo00/67-VPN-Client",
-              currentVersion: APP_VERSION,
-              includePrerelease: !!merged.includePrerelease,
-            })
-              .then((res) => {
-                if (res.has_update && res.url) {
-                  setUpdateModal({
-                    version: res.latest_version,
-                    url: res.url,
-                    changelog: res.changelog,
-                  });
+                  const merged = { ...defaultSettings, ...parsed.settings };
+                  setSettings(structuredClone(merged));
+                  invoke("set_log_limit", { limit: merged.logLimit || 2000 }).catch(() => {});
+                  invoke("set_minimize_to_tray", { enable: merged.minimizeToTray !== false }).catch(() => {});
+                  invoke("set_autostart", { enable: !!merged.autoStart }).catch(() => {});
+                  invoke("set_kill_on_exit", { enable: merged.killChildrenOnExit !== false }).catch(() => {});
                 }
-              })
-              .catch(() => {});
-          } else {
-            getCurrentWindow().show().catch(() => {});
-            invoke<{
-              has_update: boolean;
-              latest_version: string;
-              url: string;
-              changelog: string;
-              is_prerelease: boolean;
-            }>("check_github_update", {
-              repo: "leonelo00/67-VPN-Client",
-              currentVersion: APP_VERSION,
-              includePrerelease: false,
-            })
-              .then((res) => {
-                if (res.has_update && res.url) {
-                  setUpdateModal({
-                    version: res.latest_version,
-                    url: res.url,
-                    changelog: res.changelog,
-                  });
-                }
-              })
-              .catch(() => {});
-          }
                 if (typeof parsed.totalBytes === "number") setTotalBytes(parsed.totalBytes);
                 return true;
               } catch {
@@ -1314,7 +1314,15 @@ function MainApp() {
         {activeTab === "stats" && (
           <StatsPage
             connected={connected}
-            core={core}
+            core={
+              selectedServer.transport === "XHTTP"
+                ? "xray"
+                : settings.core === "auto"
+                ? mode === "tun"
+                  ? "sing-box"
+                  : "xray"
+                : settings.core
+            }
             seconds={seconds}
             speedUp={speedUp}
             speedDown={speedDown}

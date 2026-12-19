@@ -156,16 +156,39 @@ fn state_file_path() -> PathBuf {
 
 #[tauri::command]
 pub fn save_state(data: String) -> Result<(), String> {
-    std::fs::write(state_file_path(), data).map_err(|e| e.to_string())
+    let path = state_file_path();
+    let tmp_path = path.with_extension("json.tmp");
+    let bak_path = path.with_extension("json.bak");
+    std::fs::write(&tmp_path, &data).map_err(|e| e.to_string())?;
+    if path.exists() {
+        let _ = std::fs::copy(&path, &bak_path);
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp_path, &path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn load_state() -> Result<String, String> {
     let path = state_file_path();
-    if !path.exists() {
-        return Ok(String::new());
+    let bak_path = path.with_extension("json.bak");
+    if path.exists() {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if !content.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&content).is_ok() {
+                return Ok(content);
+            }
+        }
     }
-    std::fs::read_to_string(path).map_err(|e| e.to_string())
+    if bak_path.exists() {
+        if let Ok(bak_content) = std::fs::read_to_string(&bak_path) {
+            if !bak_content.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&bak_content).is_ok() {
+                let _ = std::fs::write(&path, &bak_content);
+                return Ok(bak_content);
+            }
+        }
+    }
+    Ok(String::new())
 }
 
 #[tauri::command]
@@ -440,6 +463,21 @@ pub async fn list_installed_apps() -> Result<Vec<ProcessItem>, String> {
     list_running_processes().await
 }
 
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn send_notification(
     app: tauri::AppHandle,
@@ -454,7 +492,12 @@ pub async fn send_notification(
         return Ok(());
     }
 
-    let url = WebviewUrl::App("index.html?notify=1".into());
+    let url_str = format!(
+        "index.html?notify=1&title={}&body={}",
+        encode_uri_component(&title),
+        encode_uri_component(&body)
+    );
+    let url = WebviewUrl::App(url_str.into());
     if let Ok(win) = WebviewWindowBuilder::new(&app, "notify", url)
         .title("67 VPN Notification")
         .inner_size(340.0, 88.0)

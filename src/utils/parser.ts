@@ -151,6 +151,32 @@ export function parseSubscriptionResponse(
   };
 }
 
+export function decodeBase64Utf8(input: string): string {
+  let b64 = input.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const pad = b64.length % 4;
+  if (pad === 2) b64 += "==";
+  else if (pad === 3) b64 += "=";
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+export function stableServerId(rawUri: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < rawUri.length; i++) {
+    const c = rawUri.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `srv_${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 export function parseProxyUri(uri: string): ServerNode | null {
   const trimmed = uri.trim();
   if (!trimmed) return null;
@@ -163,7 +189,7 @@ export function parseProxyUri(uri: string): ServerNode | null {
       const rawType = url.searchParams.get("type")?.toUpperCase();
       const transport = rawType && rawType !== "TCP" ? rawType : undefined;
       return {
-        id: crypto.randomUUID(),
+        id: stableServerId(trimmed),
         name,
         protocol: "VLESS",
         transport,
@@ -178,7 +204,7 @@ export function parseProxyUri(uri: string): ServerNode | null {
       const url = new URL(trimmed);
       const name = decodeURIComponent(url.hash.replace(/^#/, "")) || url.hostname;
       return {
-        id: crypto.randomUUID(),
+        id: stableServerId(trimmed),
         name,
         protocol: "TROJAN",
         security: "TLS",
@@ -193,7 +219,7 @@ export function parseProxyUri(uri: string): ServerNode | null {
       const url = new URL(normalized);
       const name = decodeURIComponent(url.hash.replace(/^#/, "")) || url.hostname;
       return {
-        id: crypto.randomUUID(),
+        id: stableServerId(trimmed),
         name,
         protocol: "HY2",
         security: "QUIC",
@@ -205,11 +231,13 @@ export function parseProxyUri(uri: string): ServerNode | null {
 
     if (trimmed.startsWith("vmess://")) {
       const b64 = trimmed.slice("vmess://".length);
-      const json = JSON.parse(atob(b64));
+      const json = JSON.parse(decodeBase64Utf8(b64));
+      const net = typeof json.net === "string" && json.net !== "tcp" ? json.net.toUpperCase() : undefined;
       return {
-        id: crypto.randomUUID(),
+        id: stableServerId(trimmed),
         name: json.ps || json.add || "VMess Server",
         protocol: "VMESS",
+        transport: net,
         security: json.tls ? "TLS" : undefined,
         address: json.add || "",
         port: Number(json.port) || 443,
@@ -218,14 +246,35 @@ export function parseProxyUri(uri: string): ServerNode | null {
     }
 
     if (trimmed.startsWith("ss://")) {
-      const url = new URL(trimmed);
-      const name = decodeURIComponent(url.hash.replace(/^#/, "")) || url.hostname || "Shadowsocks";
+      const hashIdx = trimmed.indexOf("#");
+      const name = hashIdx >= 0 ? decodeURIComponent(trimmed.slice(hashIdx + 1)) : "";
+      const body = (hashIdx >= 0 ? trimmed.slice(5, hashIdx) : trimmed.slice(5)).split("?")[0];
+      let address = "";
+      let port = 443;
+      if (body.includes("@")) {
+        const url = new URL(trimmed);
+        address = url.hostname;
+        port = Number(url.port) || 443;
+      } else {
+        const decoded = decodeBase64Utf8(body);
+        const atIdx = decoded.lastIndexOf("@");
+        if (atIdx >= 0) {
+          const hostPort = decoded.slice(atIdx + 1);
+          const colonIdx = hostPort.lastIndexOf(":");
+          if (colonIdx > 0) {
+            address = hostPort.slice(0, colonIdx).replace(/^\[|\]$/g, "");
+            port = Number(hostPort.slice(colonIdx + 1)) || 443;
+          } else {
+            address = hostPort;
+          }
+        }
+      }
       return {
-        id: crypto.randomUUID(),
-        name,
+        id: stableServerId(trimmed),
+        name: name || address || "Shadowsocks",
         protocol: "SS",
-        address: url.hostname || "shadowsocks",
-        port: Number(url.port) || 443,
+        address: address || "shadowsocks",
+        port,
         rawUri: trimmed,
       };
     }

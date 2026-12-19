@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Search, Copy, Trash2, Check } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Search, Copy, Trash2, Check, ArrowDown } from "lucide-react";
 
 interface LogsPageProps {
   logs: string[];
@@ -12,8 +12,12 @@ export function LogsPage({ logs, onClear }: LogsPageProps) {
   const [search, setSearch] = useState("");
   const [level, setLevel] = useState<LogLevelFilter>("ALL");
   const [copied, setCopied] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [frozenLogs, setFrozenLogs] = useState<string[] | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
-  const filtered = logs.filter((line) => {
+  const sourceLogs = frozenLogs ?? logs;
+  const filtered = sourceLogs.filter((line) => {
     const upper = line.toUpperCase();
     const matchesLevel =
       level === "ALL" ||
@@ -23,6 +27,24 @@ export function LogsPage({ logs, onClear }: LogsPageProps) {
     const matchesSearch = line.toLowerCase().includes(search.toLowerCase());
     return matchesLevel && matchesSearch;
   });
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [filtered.length, autoScroll]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+    if (nearBottom !== autoScroll) {
+      setAutoScroll(nearBottom);
+      setFrozenLogs(nearBottom ? null : logs);
+    }
+  };
 
   const handleCopy = async () => {
     try {
@@ -50,6 +72,20 @@ export function LogsPage({ logs, onClear }: LogsPageProps) {
         <div className="servers-actions">
           <button
             className="check-btn"
+            onClick={() => {
+              setAutoScroll(true);
+              setFrozenLogs(null);
+              const el = scrollRef.current;
+              if (el) el.scrollTop = el.scrollHeight;
+            }}
+            style={autoScroll ? { borderColor: "rgba(52, 211, 153, 0.45)", color: "var(--accent)" } : undefined}
+            title="Автопрокрутка логов вниз"
+          >
+            <ArrowDown size={14} />
+            {autoScroll ? "Автопрокрутка" : "Вниз"}
+          </button>
+          <button
+            className="check-btn"
             onClick={handleCopy}
             title="Копировать логи"
           >
@@ -58,7 +94,10 @@ export function LogsPage({ logs, onClear }: LogsPageProps) {
           </button>
           <button
             className="check-btn"
-            onClick={onClear}
+            onClick={() => {
+              setFrozenLogs(null);
+              onClear();
+            }}
             title="Очистить логи"
           >
             <Trash2 size={14} />
@@ -93,7 +132,9 @@ export function LogsPage({ logs, onClear }: LogsPageProps) {
       </div>
 
       <div
-        className="settings-card"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="settings-card logs-viewport"
         style={{
           flex: 1,
           alignItems: "flex-start",
@@ -103,6 +144,7 @@ export function LogsPage({ logs, onClear }: LogsPageProps) {
           flexDirection: "column",
           gap: 4,
           userSelect: "text",
+          cursor: "text",
         }}
       >
         {filtered.length === 0 ? (

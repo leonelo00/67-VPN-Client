@@ -46,12 +46,19 @@ mod win_wfp {
     }
 
     #[repr(C)]
+    struct FwpV6AddrAndMask {
+        addr: [u8; 16],
+        prefix_length: u8,
+    }
+
+    #[repr(C)]
     union FwpValueUnion {
         uint8: u8,
         uint16: u16,
         uint32: u32,
         byte_blob: *mut FwpByteBlob,
         v4_addr_mask: *mut FwpV4AddrAndMask,
+        v6_addr_mask: *mut FwpV6AddrAndMask,
         ptr: *mut c_void,
     }
 
@@ -98,10 +105,17 @@ mod win_wfp {
     const FWP_UINT8: u32 = 1;
     const FWP_BYTE_BLOB_TYPE: u32 = 10;
     const FWP_V4_ADDR_MASK: u32 = 16;
+    const FWP_V6_ADDR_MASK: u32 = 17;
     const FWP_MATCH_EQUAL: u32 = 0;
     const FWP_ACTION_BLOCK: u32 = 0x00001001;
     const FWP_ACTION_PERMIT: u32 = 0x00001002;
 
+    const FWPM_CONDITION_IP_LOCAL_ADDRESS: Guid = Guid {
+        data1: 0xd9ee00de,
+        data2: 0xc1ef,
+        data3: 0x4617,
+        data4: [0xbf, 0xe3, 0xff, 0xd8, 0xf5, 0xa0, 0x89, 0x57],
+    };
     const FWPM_LAYER_ALE_AUTH_CONNECT_V4: Guid = Guid {
         data1: 0xc38d57d1,
         data2: 0x05a7,
@@ -247,6 +261,36 @@ mod win_wfp {
                 return Err(e);
             }
 
+            // 1b. Permit IPv6 loopback ::1/128 on V6
+            let mut lo6_mask = FwpV6AddrAndMask {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                prefix_length: 128,
+            };
+            let lo6_cond = [FwpmFilterCondition0 {
+                field_key: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                match_type: FWP_MATCH_EQUAL,
+                condition_value: FwpValue0 {
+                    r#type: FWP_V6_ADDR_MASK,
+                    value: FwpValueUnion { v6_addr_mask: &mut lo6_mask },
+                },
+            }];
+            let _ = add_filter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWP_ACTION_PERMIT, 10, &lo6_cond);
+
+            // 1c. Permit outbound traffic originating from TUN subnet 172.26.0.0/30
+            let mut tun_local_mask = FwpV4AddrAndMask {
+                addr: 0xAC1A0000, // 172.26.0.0
+                mask: 0xFFFFFFFC, // /30
+            };
+            let tun_cond = [FwpmFilterCondition0 {
+                field_key: FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                match_type: FWP_MATCH_EQUAL,
+                condition_value: FwpValue0 {
+                    r#type: FWP_V4_ADDR_MASK,
+                    value: FwpValueUnion { v4_addr_mask: &mut tun_local_mask },
+                },
+            }];
+            let _ = add_filter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT, 10, &tun_cond);
+
             // 2. Permit VPN core binaries (xray.exe, sing-box.exe) on V4 & V6
             for path in allowed_exes {
                 if let Some(p_str) = path.to_str() {
@@ -303,6 +347,9 @@ pub fn set_kill_switch(state: tauri::State<'_, SharedCore>, enable: bool) -> Res
     #[cfg(target_os = "windows")]
     if enable {
         let mut allowed = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            allowed.push(exe);
+        }
         if let Ok(p) = resolve_binary_path("xray") {
             allowed.push(p);
         }

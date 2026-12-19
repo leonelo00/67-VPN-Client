@@ -1,4 +1,4 @@
-﻿import { ServerNode } from "./parser";
+﻿import { ServerNode, decodeBase64Utf8 } from "./parser";
 import { AppSettings } from "../components/SettingsPage";
 
 export interface GeoCacheInfo {
@@ -27,7 +27,7 @@ export function buildCoreConfig(
   if (core === "sing-box") {
     return buildSingBoxConfig(server, mode, settings, geoCache, serverIps, allServers);
   }
-  return buildXrayConfig(server, settings);
+  return buildXrayConfig(server, settings, mode);
 }
 
 function pushParsedRuleGroup(
@@ -341,6 +341,26 @@ function buildSingBoxOutbound(
               transport: {
                 type: "ws",
                 path: url.searchParams.get("path") || "/",
+                ...(url.searchParams.get("host")
+                  ? { headers: { Host: url.searchParams.get("host")! } }
+                  : {}),
+              },
+            }
+          : type === "grpc"
+          ? {
+              transport: {
+                type: "grpc",
+                service_name: url.searchParams.get("serviceName") || "",
+              },
+            }
+          : type === "httpupgrade"
+          ? {
+              transport: {
+                type: "httpupgrade",
+                path: url.searchParams.get("path") || "/",
+                ...(url.searchParams.get("host")
+                  ? { host: url.searchParams.get("host")! }
+                  : {}),
               },
             }
           : {}),
@@ -365,6 +385,9 @@ function buildSingBoxOutbound(
       };
     } else if (server.rawUri.startsWith("trojan://")) {
       const url = new URL(server.rawUri);
+      const tType = url.searchParams.get("type") || "tcp";
+      const tHost = url.searchParams.get("host") || "";
+      const tPath = url.searchParams.get("path") || "/";
       outbound = {
         type: "trojan",
         tag: "proxy",
@@ -374,10 +397,23 @@ function buildSingBoxOutbound(
         tls: {
           enabled: true,
           server_name: url.searchParams.get("sni") || url.hostname,
+          insecure: !!settings.allowInsecure || url.searchParams.get("allowInsecure") === "1",
         },
+        ...(tType === "ws"
+          ? {
+              transport: {
+                type: "ws",
+                path: tPath,
+                ...(tHost ? { headers: { Host: tHost } } : {}),
+              },
+            }
+          : tType === "grpc"
+          ? { transport: { type: "grpc", service_name: url.searchParams.get("serviceName") || "" } }
+          : {}),
       };
     } else if (server.rawUri.startsWith("vmess://")) {
-      const json = JSON.parse(atob(server.rawUri.slice("vmess://".length)));
+      const json = JSON.parse(decodeBase64Utf8(server.rawUri.slice("vmess://".length)));
+      const vNet = json.net || "tcp";
       outbound = {
         type: "vmess",
         tag: "proxy",
@@ -391,15 +427,27 @@ function buildSingBoxOutbound(
               tls: {
                 enabled: true,
                 server_name: json.sni || json.host || json.add,
+                insecure: !!settings.allowInsecure,
               },
             }
+          : {}),
+        ...(vNet === "ws"
+          ? {
+              transport: {
+                type: "ws",
+                path: json.path || "/",
+                ...(json.host ? { headers: { Host: json.host } } : {}),
+              },
+            }
+          : vNet === "grpc"
+          ? { transport: { type: "grpc", service_name: json.path || "" } }
           : {}),
       };
     } else if (server.rawUri.startsWith("ss://")) {
       const url = new URL(server.rawUri);
       const userInfo = url.username.includes(":")
         ? decodeURIComponent(url.username)
-        : atob(decodeURIComponent(url.username));
+        : decodeBase64Utf8(decodeURIComponent(url.username));
       const [method, password] = userInfo.split(":");
       outbound = {
         type: "shadowsocks",
@@ -465,11 +513,18 @@ function buildSingBoxConfig(
       ? "1.1.1.1"
       : settings.dnsServer === "adguard"
       ? "94.140.14.14"
+      : settings.dnsServer === "custom"
+      ? settings.customDns?.trim() || "1.1.1.1"
       : settings.dnsServer;
 
   const dnsServers: Record<string, unknown>[] = [
     { tag: "dns-remote", type: "udp", server: dnsRemoteIp, detour: "proxy" },
-    { tag: "dns-local", type: "local" },
+    settings.domesticDns && settings.domesticDns !== "system"
+      ? { tag: "dns-local", type: "udp", server: settings.domesticDns }
+      : { tag: "dns-local", type: "local" },
+    ...(mode === "tun" && settings.fakeDns !== false
+      ? [{ tag: "dns-fakeip", type: "fakeip", inet4_range: "198.18.0.0/15" }]
+      : []),
   ];
 
   const routeRules: Record<string, unknown>[] = [
@@ -550,6 +605,16 @@ function buildSingBoxConfig(
   if (serverDomains.size > 0) {
     dnsRules.push({ domain: Array.from(serverDomains), server: "dns-local" });
   }
+  if (mode === "tun" && settings.fakeDns !== false) {
+    dnsRules.push({ query_type: ["A", "AAAA"], server: "dns-fakeip" });
+  }
+
+  const dnsStrategy =
+    settings.ipv6Mode === "disable"
+      ? "ipv4_only"
+      : settings.ipv6Mode === "prefer_ipv4"
+      ? "prefer_ipv4"
+      : undefined;
 
   const finalOutbound =
     settings.perAppEnabled && settings.perAppMode === "proxy" ? "direct" : "proxy";
@@ -569,6 +634,7 @@ function buildSingBoxConfig(
       dns: {
         servers: dnsServers,
         rules: dnsRules,
+        ...(dnsStrategy ? { strategy: dnsStrategy } : {}),
         final: "dns-remote",
       },
       inbounds,
@@ -605,7 +671,11 @@ function buildSingBoxConfig(
   );
 }
 
-function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
+function buildXrayConfig(
+  server: ServerNode,
+  settings: AppSettings,
+  appMode: "tun" | "proxy" = "proxy"
+): string {
   const listenAddr = settings.allowLan ? "0.0.0.0" : "127.0.0.1";
   let outbound: Record<string, unknown> | null = null;
 
@@ -664,6 +734,30 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
                   ...(extra ? { extra } : {}),
                 },
               }
+            : network === "ws"
+            ? {
+                wsSettings: {
+                  path: url.searchParams.get("path") || "/",
+                  ...(url.searchParams.get("host")
+                    ? { headers: { Host: url.searchParams.get("host")! } }
+                    : {}),
+                },
+              }
+            : network === "grpc"
+            ? {
+                grpcSettings: {
+                  serviceName: url.searchParams.get("serviceName") || "",
+                },
+              }
+            : network === "httpupgrade"
+            ? {
+                httpupgradeSettings: {
+                  path: url.searchParams.get("path") || "/",
+                  ...(url.searchParams.get("host")
+                    ? { host: url.searchParams.get("host")! }
+                    : {}),
+                },
+              }
             : {}),
           ...(security === "reality"
             ? {
@@ -688,6 +782,12 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
       };
     } else if (server.rawUri.startsWith("trojan://")) {
       const url = new URL(server.rawUri);
+      const tNet = url.searchParams.get("type") || "tcp";
+      const tSec = url.searchParams.get("security") || "tls";
+      const tSni = url.searchParams.get("sni") || url.hostname;
+      const tFp = url.searchParams.get("fp") || "chrome";
+      const tHost = url.searchParams.get("host") || "";
+      const tPath = url.searchParams.get("path") || "/";
       outbound = {
         protocol: "trojan",
         tag: "proxy",
@@ -701,15 +801,40 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
           ],
         },
         streamSettings: {
-          network: "tcp",
-          security: "tls",
-          tlsSettings: {
-            serverName: url.searchParams.get("sni") || url.hostname,
-          },
+          network: tNet,
+          security: tSec,
+          ...(tSec === "tls"
+            ? {
+                tlsSettings: {
+                  serverName: tSni,
+                  fingerprint: tFp,
+                  allowInsecure: !!settings.allowInsecure || url.searchParams.get("allowInsecure") === "1",
+                },
+              }
+            : {}),
+          ...(tNet === "ws"
+            ? {
+                wsSettings: {
+                  path: tPath,
+                  ...(tHost ? { headers: { Host: tHost } } : {}),
+                },
+              }
+            : tNet === "grpc"
+            ? { grpcSettings: { serviceName: url.searchParams.get("serviceName") || "" } }
+            : tNet === "httpupgrade"
+            ? {
+                httpupgradeSettings: {
+                  path: tPath,
+                  ...(tHost ? { host: tHost } : {}),
+                },
+              }
+            : {}),
         },
       };
     } else if (server.rawUri.startsWith("vmess://")) {
-      const json = JSON.parse(atob(server.rawUri.slice("vmess://".length)));
+      const json = JSON.parse(decodeBase64Utf8(server.rawUri.slice("vmess://".length)));
+      const vNet = json.net || "tcp";
+      const vSec = json.tls === "tls" ? "tls" : "none";
       outbound = {
         protocol: "vmess",
         tag: "proxy",
@@ -723,15 +848,33 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
           ],
         },
         streamSettings: {
-          network: json.net || "tcp",
-          security: json.tls === "tls" ? "tls" : "none",
+          network: vNet,
+          security: vSec,
+          ...(vSec === "tls"
+            ? {
+                tlsSettings: {
+                  serverName: json.sni || json.host || json.add,
+                  allowInsecure: !!settings.allowInsecure,
+                },
+              }
+            : {}),
+          ...(vNet === "ws"
+            ? {
+                wsSettings: {
+                  path: json.path || "/",
+                  ...(json.host ? { headers: { Host: json.host } } : {}),
+                },
+              }
+            : vNet === "grpc"
+            ? { grpcSettings: { serviceName: json.path || "" } }
+            : {}),
         },
       };
     } else if (server.rawUri.startsWith("ss://")) {
       const url = new URL(server.rawUri);
       const userInfo = url.username.includes(":")
         ? decodeURIComponent(url.username)
-        : atob(decodeURIComponent(url.username));
+        : decodeBase64Utf8(decodeURIComponent(url.username));
       const [method, password] = userInfo.split(":");
       outbound = {
         protocol: "shadowsocks",
@@ -759,6 +902,7 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
   const outbounds: Record<string, unknown>[] = [
     outbound,
     { protocol: "freedom", tag: "direct" },
+    { protocol: "blackhole", tag: "block", settings: {} },
   ];
 
   if (settings.mux) {
@@ -802,51 +946,87 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
     });
   }
 
-  const routeRules: Record<string, unknown>[] =
-    settings.sniffing !== false ? [{ action: "sniff" }] : [];
-  const ruleSets = new Map<string, Record<string, unknown>>();
+  const xrayRules: Record<string, unknown>[] = [];
   const activeProfile = settings.routingProfiles?.find(
     (p) => p.id === settings.activeProfileId
   );
 
-  if (activeProfile) {
-    if (activeProfile.bypassLan) {
-      routeRules.push({ ip_is_private: true, outbound: "direct" });
+  const pushXrayRules = (rawRules: string[] | string, outboundTag: "direct" | "proxy" | "block") => {
+    const domains: string[] = [];
+    const ips: string[] = [];
+    const lines = Array.isArray(rawRules) ? rawRules : (rawRules || "").split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+      if (line.startsWith("geosite:") || line.startsWith("geoip:")) continue;
+      if (line.startsWith("domain:") || line.startsWith("full:") || line.startsWith("regexp:")) {
+        domains.push(line);
+      } else if (line.startsWith("ip:") || line.startsWith("cidr:")) {
+        ips.push(line.replace(/^(ip:|cidr:)/, ""));
+      } else if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(line) || line.includes(":")) {
+        ips.push(line);
+      } else {
+        domains.push(`domain:${line}`);
+      }
     }
-    const order = (activeProfile.ruleOrder || "block-proxy-direct").split("-") as (
-      | "block"
-      | "proxy"
-      | "direct"
-    )[];
-    for (const kind of order) {
-      if (kind === "direct") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.directRules, "direct");
-      if (kind === "proxy") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.proxyRules, "proxy");
-      if (kind === "block") pushParsedRuleGroup(routeRules, ruleSets, activeProfile.blockRules, "block");
+    if (domains.length > 0) {
+      xrayRules.push({ type: "field", domain: domains, outboundTag });
     }
-  } else if (settings.routingMode === "bypass_lan") {
-    routeRules.push({ ip_is_private: true, outbound: "direct" });
+    if (ips.length > 0) {
+      xrayRules.push({ type: "field", ip: ips, outboundTag });
+    }
+  };
+
+  const privateCidrs = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+  ];
+
+  if (appMode === "proxy") {
+    if (activeProfile) {
+      if (activeProfile.bypassLan) {
+        xrayRules.push({ type: "field", ip: privateCidrs, outboundTag: "direct" });
+      }
+      const order = (activeProfile.ruleOrder || "block-proxy-direct").split("-") as (
+        | "block"
+        | "proxy"
+        | "direct"
+      )[];
+      for (const kind of order) {
+        if (kind === "direct") pushXrayRules(activeProfile.directRules, "direct");
+        if (kind === "proxy") pushXrayRules(activeProfile.proxyRules, "proxy");
+        if (kind === "block") pushXrayRules(activeProfile.blockRules, "block");
+      }
+    } else if (settings.routingMode === "bypass_lan") {
+      xrayRules.push({ type: "field", ip: privateCidrs, outboundTag: "direct" });
+    }
   }
 
-  if (settings.perAppEnabled) {
-    const items = settings.perAppItems || [];
-    const byName = items.filter((i) => i.matchBy === "name").map((i) => i.name);
-    const byPath = items.filter((i) => i.matchBy === "path").map((i) => i.path);
-    const outTag = settings.perAppMode === "bypass" ? "direct" : "proxy";
-    if (byName.length > 0) routeRules.push({ process_name: byName, outbound: outTag });
-    if (byPath.length > 0) routeRules.push({ process_path: byPath, outbound: outTag });
-  }
+  const dnsAddr =
+    settings.dnsServer === "system"
+      ? "localhost"
+      : settings.dnsServer === "adguard"
+      ? "94.140.14.14"
+      : settings.dnsServer === "custom"
+      ? settings.customDns?.trim() || "1.1.1.1"
+      : settings.dnsServer;
+
+  const sniffingCfg =
+    settings.sniffing !== false
+      ? { enabled: true, destOverride: ["http", "tls", "quic"] }
+      : undefined;
 
   return JSON.stringify(
     {
       log: { loglevel: settings.logLevel === "warn" ? "warning" : settings.logLevel },
       dns: {
-        servers: [
-          settings.dnsServer === "system"
-            ? "localhost"
-            : settings.dnsServer === "adguard"
-            ? "94.140.14.14"
-            : settings.dnsServer,
-        ],
+        servers: [dnsAddr],
       },
       inbounds: [
         {
@@ -854,14 +1034,24 @@ function buildXrayConfig(server: ServerNode, settings: AppSettings): string {
           listen: listenAddr,
           protocol: "socks",
           settings: { udp: true },
+          ...(sniffingCfg ? { sniffing: sniffingCfg } : {}),
         },
         {
           port: settings.localPort + 1,
           listen: listenAddr,
           protocol: "http",
+          ...(sniffingCfg ? { sniffing: sniffingCfg } : {}),
         },
       ],
       outbounds,
+      ...(appMode === "proxy" && xrayRules.length > 0
+        ? {
+            routing: {
+              domainStrategy: "IPIfNonMatch",
+              rules: xrayRules,
+            },
+          }
+        : {}),
     },
     null,
     2
